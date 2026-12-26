@@ -1,0 +1,16 @@
+wait 3
+loadstate 1
+wait 4
+poke 1fc0 1d13
+poke 1f64 4b00
+poke 84 01
+wait 150
+press down 100
+press right 100
+press left 200
+press up 100
+press right 60
+press down 200
+press left 100
+press up 100
+quit
