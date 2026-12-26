@@ -49,6 +49,9 @@ add_executable(FinalFantasyViSNESRecomp
     src/qol_play.c
     src/qol_lang.c
     src/qol_menu.c
+    src/qol_voxel.c
+    src/voxel_world.c
+    src/field_relief.c
     src/gen_stubs.c
 )
 

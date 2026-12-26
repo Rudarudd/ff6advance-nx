@@ -11,16 +11,19 @@
 #include "qol_lang.h"
 #include "qol_panels.h"
 #include "qol_play.h"
+#include "qol_voxel.h"
 #include "qol_widescreen.h"
 #include "snes_osd.h"
 #include "snes_overlay_draw.h"
 #include "desktop/sdl_compat.h"
 
-enum { W = 512, H = 448, ROW_H = 26, ROW_Y = 52 };
+enum { W = 512, H = 448, ROW_H = 20, ROW_Y = 46 };
 
 enum {
   R_LANG, R_ENCOUNTERS, R_DASH, R_FAST, R_EXP, R_MAGIC, R_GIL, R_AUTOSAVE,
-  R_PANELS, R_WIDE, R_SMOOTH, R_LOAD, R_COUNT
+  R_PANELS, R_WIDE, R_SMOOTH,
+  R_VOXEL, R_FIELD, R_BATTLE, R_SPELLS,
+  R_LOAD, R_COUNT
 };
 /* [0] English, [1] Portuguese: the panel follows the language chosen in it. */
 static const struct { const char *label, *help1, *help2; } kRows[2][R_COUNT] = {{
@@ -35,6 +38,10 @@ static const struct { const char *label, *help1, *help2; } kRows[2][R_COUNT] = {
   {"SIDE ART", "ART IN THE BARS BESIDE THE GAME.", ""},
   {"WIDESCREEN", "WIDER MAP. MAY RUN SLOWER.", "HIDES THE SIDE ART."},
   {"SMOOTH IMAGE", "MAKES THE PIXELS LESS SHARP.", ""},
+  {"3D WORLD MAP", "THE WORLD MAP IN VOXELS.", "OFF: THE ORIGINAL MAP."},
+  {"3D TOWNS", "TOWNS, CASTLES AND DUNGEONS WITH DEPTH.", "OFF: ORIGINAL. NEEDS WIDESCREEN OFF."},
+  {"3D BATTLES", "BATTLES ON A STAGE WITH DEPTH.", "OFF: THE ORIGINAL BATTLES."},
+  {"ENHANCED SPELLS", "LIGHT, SPARKS AND SMOKE IN 3D BATTLES.", "OFF: THE SPELLS AS THEY WERE."},
   {"LOAD AUTO-SAVE", "GOES BACK TO THE LAST AUTOMATIC SAVE.", "WHAT YOU DID AFTER IT IS LOST."},
 }, {
   {"IDIOMA", "IDIOMA DO JOGO E DESTE PAINEL.", "O JOGO MUDA NA PRÓXIMA FALA."},
@@ -48,6 +55,10 @@ static const struct { const char *label, *help1, *help2; } kRows[2][R_COUNT] = {
   {"MOLDURAS", "ARTE NAS FAIXAS AO LADO DO JOGO.", ""},
   {"WIDESCREEN", "MAPA MAIS LARGO. PODE FICAR MAIS LENTO.", "ESCONDE AS MOLDURAS."},
   {"SUAVIZAR IMAGEM", "DEIXA OS PIXELS MENOS MARCADOS.", ""},
+  {"MAPA-MÚNDI EM 3D", "O MAPA-MÚNDI EM VOXELS.", "DESLIGADO: O MAPA ORIGINAL."},
+  {"CIDADES EM 3D", "CIDADES, CASTELOS E MASMORRAS COM RELEVO.", "DESLIGADO: ORIGINAL. EXIGE WIDESCREEN DESLIGADO."},
+  {"BATALHAS EM 3D", "BATALHAS NUM PALCO COM PROFUNDIDADE.", "DESLIGADO: AS BATALHAS ORIGINAIS."},
+  {"MAGIAS REALÇADAS", "LUZ, FAÍSCAS E FUMAÇA NAS BATALHAS EM 3D.", "DESLIGADO: AS MAGIAS COMO ERAM."},
   {"VOLTAR AO AUTO-SAVE", "VOLTA AO ÚLTIMO PONTO GRAVADO SOZINHO.", "O QUE VOCÊ FEZ DEPOIS DELE SE PERDE."},
 }};
 
@@ -118,6 +129,9 @@ static void Value(int row, char *out, size_t cap)
     }
     case R_WIDE:       snprintf(out, cap, "%s", OnOff(QolWidescreenEnabled())); break;
     case R_SMOOTH:     snprintf(out, cap, "%s", OnOff(snesrecomp_get_linear_filter())); break;
+    case R_VOXEL: case R_FIELD: case R_BATTLE: case R_SPELLS:
+      snprintf(out, cap, "%s", QolVoxelAvailable() ? OnOff(row == R_VOXEL ? QolVoxelEnabled() : row == R_FIELD ? QolField3dEnabled() : row == R_BATTLE ? QolBattle3dEnabled() : QolSpells3dEnabled()) : Tr("NEEDS OPENGL", "PRECISA DE OPENGL"));
+      break;
     default:
       n = QolAutoSaveAge();
       if (s_confirm) snprintf(out, cap, "%s", Tr("A = YES", "A = SIM"));
@@ -152,6 +166,10 @@ static void Change(int row, int d)
     case R_PANELS:     QolPanelsStep(d); break;
     case R_WIDE:       QolWidescreenSet(!QolWidescreenEnabled()); break;
     case R_SMOOTH:     snesrecomp_set_linear_filter(!snesrecomp_get_linear_filter()); break;
+    case R_VOXEL:      if (QolVoxelAvailable()) QolVoxelSet(!QolVoxelEnabled()); break;
+    case R_FIELD:      if (QolVoxelAvailable()) QolField3dSet(!QolField3dEnabled()); break;
+    case R_BATTLE:     if (QolVoxelAvailable()) QolBattle3dSet(!QolBattle3dEnabled()); break;
+    case R_SPELLS:     if (QolVoxelAvailable()) QolSpells3dSet(!QolSpells3dEnabled()); break;
     default: break;
   }
 }
@@ -169,13 +187,13 @@ static void Draw(void)
       snes_ovl_fill_rect(s_px, W, H, 12, y, 3, ROW_H - 2, 0xFFFFD24Du);
     }
     Value(i, v, sizeof v);
-    Text(24, y + 7, kRows[Pt()][i].label, on ? 0xFFFFFFFFu : 0xFFB8BDC8u, 2);
+    Text(24, y + 3, kRows[Pt()][i].label, on ? 0xFFFFFFFFu : 0xFFB8BDC8u, 2);
     /* Values that do not fit beside the label drop to the small size. */
     const int room = W - 24 - 24 - 16 * Length(kRows[Pt()][i].label) - 16;
     const int k = 16 * Length(v) <= room ? 2 : 1;
-    Text(W - 24 - 8 * k * Length(v), y + (k == 2 ? 7 : 10), v, on ? 0xFFFFD24Du : 0xFF8FB8E8u, k);
+    Text(W - 24 - 8 * k * Length(v), y + (k == 2 ? 3 : 6), v, on ? 0xFFFFD24Du : 0xFF8FB8E8u, k);
   }
-  const int hy = ROW_Y + R_COUNT * ROW_H + 10;
+  const int hy = ROW_Y + R_COUNT * ROW_H + 8;
   Text(24, hy, s_confirm ? Tr("PRESS A AGAIN TO CONFIRM.", "APERTE A DE NOVO PARA CONFIRMAR.") : kRows[Pt()][s_sel].help1, 0xFFE2E5EBu, 1);
   Text(24, hy + 15, s_confirm ? "" : kRows[Pt()][s_sel].help2, 0xFFE2E5EBu, 1);
   const int by = H - 34;
@@ -245,5 +263,23 @@ int QolMenuImage(const uint32_t **pixels, int *w, int *h)
   if (!s_open) return 0;
   if (s_dirty) { Draw(); s_dirty = 0; }
   *pixels = s_px; *w = W; *h = H;
+  return 1;
+}
+
+static uint32_t s_note[W * H];
+static int s_noted;
+void QolMenuNote(const char *title, const char *const *line, int n)
+{
+  snes_ovl_fill_rect(s_px, W, H, 0, 0, W, H, 0xF00F1420u);
+  snes_ovl_stroke_rect(s_px, W, H, 2, 2, W - 4, H - 4, 0xFF6B5630u);
+  Text(24, 20, title, 0xFFFFD24Du, 2);
+  for (int i = 0; i < n; i++) Text(24, 56 + i * 21, line[i], i ? 0xFFFFFFFFu : 0xFF8FB8E8u, 1);
+  memcpy(s_note, s_px, sizeof s_note);
+  s_dirty = s_noted = 1;
+}
+int QolMenuNoteImage(const uint32_t **pixels, int *w, int *h)
+{
+  if (!s_noted) return 0;
+  *pixels = s_note; *w = W; *h = H;
   return 1;
 }

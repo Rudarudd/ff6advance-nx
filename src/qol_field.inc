@@ -1,0 +1,851 @@
+/* Final Fantasy VI — towns and dungeons with depth. Part of qol_voxel.c.
+ *
+ * The PPU draws the map as always; a hook takes each finished line apart: the
+ * scenery without the people, whom each point of a person belongs to, and what
+ * is not part of the world (windows with text). The scenery is laid over the
+ * heights field_relief.c works out, the people stand upright on it, and the
+ * camera looks from about the angle the painting was made from. Around the old
+ * screen the map goes on, painted here from the game's own memory. */
+
+#include "field_relief.h"
+
+enum { FLD_W = 512, FLD_H = 384,                           /* the piece of map that is painted */
+       FLD_X = 128, FLD_Y = 88,                            /* where the old screen lies in it */
+       FLD_WHO = 64, NOBODY = 255, SOMEBODY = 254, UNPAINTED = 253,
+       F_NMI = 0x0182, F_SCROLL = 0x5C, F_SCROLL2 = 0x64, F_MAP = 0x82, F_SET = 0x524, F_SIZE = 0x86, F_PROPS = 0x7600,
+       F_LAYOUT = 0x10000, F_LAYOUT2 = 0x14000, F_TILES = 0x1C000, F_TILES2 = 0x1C800 };
+static struct {
+  uint32_t full[224][256];                                 /* the picture; top byte: whose, NOBODY, or 0 where it is no scenery */
+  uint32_t bg[224][256];                                   /* what is behind people, where memory cannot tell (`redraw`) */
+  uint32_t ui[224][256];
+  struct { int16_t x, y, foot, x1, y1; } body[FLD_WHO];
+  int bodies, seen, lit, on, redraw, thrift;                /* thrift: only lines with people or text are painted */
+  uint16_t h1, v1, h2, v2;
+  uint8_t flat[224], mode[224], any[224], own[256][256];
+  uint8_t odd[14];                                         /* 16 lines each: shows what memory does not tell; for how many looks more */
+  uint64_t mix[2];                                         /* how the layers are put together: in this picture, and when all was well */
+} s_fc;
+static struct { int valid, tick, last, x, y, x2, y2, map, frame, fresh, hide; float lit, conf, gain[3], h; uint32_t back; } s_fl;
+/* Worked out on another core; until then the old one stays, and a new map waits in the dark. */
+static Relief s_rel, s_rel_next;
+static RelIn s_look, s_look_next;                          /* the map as it is now, and as it was given to work out */
+static uint64_t s_rel_key;
+static SDL_Thread *s_rel_thread;
+static SDL_atomic_t s_rel_done;
+static int s_rel_map = -1, s_rel_new;
+static int s_fld_ready, s_fld_failed;
+enum { F_GROUND, F_BODY, F_PAGE };
+static GLuint s_fld_prog[3], s_fld_full, s_fld_bg, s_fld_ui, s_fld_vao, s_fld_vbo, s_fld_ebo,
+              s_fld_dots, s_fld_word, s_fld_vram, s_fld_rgb, s_fld_room, s_fld_under, s_fld_page[2], s_fld_fb;
+
+static int InField(void)
+{
+  return g_snes && g_ppu && Ram()[W_NMI_BANK] == 0xC0 && R16(W_NMI_BANK - 2) == F_NMI && (R16(F_MAP) & 0x1FF) >= 3;
+}
+
+/* ── per line, on the raster's thread ───────────────────────────────────── */
+static void FieldBodies(const Ppu *p)
+{
+  static const uint8_t sizes[8][2] = {{8,16},{8,32},{8,64},{16,32},{16,64},{32,64},{16,32},{16,32}};
+  struct { int16_t x, y, size, low, id; } o[128];
+  int n = 0;
+  memset(s_fc.own, 0, sizeof s_fc.own);
+  s_fc.bodies = 0;
+  for (int i = 0; i < 128; i++) {
+    const int a = p->oam[i * 2], attr = p->oam[i * 2 + 1], hi = p->highOam[i >> 2] >> (i & 3) * 2;
+    const int size = sizes[PPU_objSize(p)][hi >> 1 & 1], x = (a & 255) - (hi & 1 ? 256 : 0);
+    const int y = (a >> 8) >= 0xE0 ? (a >> 8) - 256 : a >> 8;
+    if (x <= -size || y <= -size || y >= 224) continue;
+    const int base = (attr & 0x100) ? PPU_objTileAdr2(p) : PPU_objTileAdr1(p);
+    int low = -1;
+    for (int j = 0; j < size; j++) for (int c = 0; c < size; c += 8) {
+      const int sx = attr & 0x4000 ? size - 8 - c : c, sy = attr & 0x8000 ? size - 1 - j : j;
+      const int tile = ((attr + (sx >> 3)) & 0x0F) | ((attr + (sy >> 3) * 16) & 0xF0);
+      const uint16_t *v = &p->vram[(base + tile * 16 + (sy & 7)) & 0x7FFF];
+      uint8_t bits = (uint8_t)(v[0] | v[0] >> 8 | v[8] | v[8] >> 8);
+      if (!bits) continue;
+      low = j;
+      const int Y = y + j;
+      if (Y < 0 || Y >= 224) continue;
+      for (int k = 0; k < 8; k++) {
+        const int X = x + c + k;
+        if (X >= 0 && X < 256 && (bits >> (attr & 0x4000 ? k : 7 - k) & 1) && !s_fc.own[Y][X]) s_fc.own[Y][X] = (uint8_t)(n + 1);
+      }
+    }
+    if (low < 0) continue;
+    o[n].x = (int16_t)x; o[n].y = (int16_t)y; o[n].size = (int16_t)size; o[n].low = (int16_t)(y + low + 1); o[n].id = (int16_t)n;
+    n++;
+  }
+  /* A person is an upper and a lower piece; bigger things are more of them. */
+  for (int pass = 1; pass;) {
+    pass = 0;
+    for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
+      if (o[i].id == o[j].id || abs(o[i].x - o[j].x) > 1 || abs(o[i].y + o[i].size - o[j].y) > 1) continue;
+      const int to = o[i].id < o[j].id ? o[i].id : o[j].id, from = o[i].id + o[j].id - to;
+      for (int k = 0; k < n; k++) if (o[k].id == from) o[k].id = (int16_t)to;
+      pass = 1;
+    }
+  }
+  uint8_t to[129] = {0};
+  for (int g = 0; g < n; g++) {
+    int k = -1;
+    for (int i = 0; i < n; i++) if (o[i].id == g) {
+      if (k < 0) {
+        if (s_fc.bodies >= FLD_WHO - 1) break;
+        k = s_fc.bodies++;
+        s_fc.body[k].x = s_fc.body[k].y = 999; s_fc.body[k].x1 = s_fc.body[k].y1 = s_fc.body[k].foot = -999;
+      }
+      if (o[i].x < s_fc.body[k].x) s_fc.body[k].x = o[i].x;
+      if (o[i].y < s_fc.body[k].y) s_fc.body[k].y = o[i].y;
+      if (o[i].x + o[i].size > s_fc.body[k].x1) s_fc.body[k].x1 = (int16_t)(o[i].x + o[i].size);
+      if (o[i].y + o[i].size > s_fc.body[k].y1) s_fc.body[k].y1 = (int16_t)(o[i].y + o[i].size);
+      if (o[i].low > s_fc.body[k].foot) s_fc.body[k].foot = o[i].low;
+      to[i + 1] = (uint8_t)(k + 1);
+    }
+  }
+  for (int y = 0; y < 224; y++) for (int x = 0; x < 256; x++) s_fc.own[y][x] = to[s_fc.own[y][x]];
+}
+static uint64_t FieldMix(const Ppu *p)
+{
+  return (uint64_t)(p->fixedColor & 0x7FFF) | (uint64_t)p->cgwsel << 16 | (uint64_t)p->cgadsub << 24 | (uint64_t)p->mosaic << 32 |
+         (uint64_t)p->screenEnabled[0] << 40 | (uint64_t)p->screenEnabled[1] << 48;
+}
+static void FieldMid(Ppu *p)
+{
+  s_fc.mix[0] = FieldMix(p);
+  s_fc.on = p->screenEnabled[0] | p->screenEnabled[1];
+  s_fc.h1 = p->hScroll[0]; s_fc.v1 = p->vScroll[0]; s_fc.h2 = p->hScroll[1]; s_fc.v2 = p->vScroll[1];
+  s_fc.lit = PPU_forcedBlank(p) ? 0 : PPU_brightness(p); s_fc.seen = 1;
+}
+/* As on the world map, where nobody sees the game's own frame, it is not
+ * painted: here but for the lines with people or text, and a few to compare. */
+static bool FieldWants(Ppu *p, int line)
+{
+  const int y = line - 1;
+  if (!s_fc.thrift || y < 0 || y >= 224 || y % 17 == 12 || s_fc.odd[y >> 4] || p->lineHasSprites || s_fc.flat[y] || PPU_brightness(p) != 15 || PPU_forcedBlank(p) || (p->bgmode & 7) != 1 || FieldMix(p) != s_fc.mix[1] ||
+      (PPU_bgTilemapAdr(p, 0) & ~0x400) != 0x4800 || PPU_bgTilemapAdr(p, 2) != 0x5800) return true;
+  if (y == 0) FieldBodies(p);
+  s_fc.mode[y] = 1; s_fc.any[y] = 0;
+  for (int x = 0; x < 256; x++) s_fc.full[y][x] = (uint32_t)UNPAINTED << 24;
+  if (y == 112) FieldMid(p);
+  return false;
+}
+static void FieldLine(Ppu *p, int line)
+{
+  const int y = line - 1;
+  if (y < 0 || y >= 224) return;
+  if (y == 0) FieldBodies(p);
+  const uint32_t *src = (const uint32_t *)(p->renderBuffer + y * p->renderPitch);
+  const PpuZbufType *main = p->bgBuffers[0].data + kPpuLineBorder, *sub = p->bgBuffers[1].data + kPpuLineBorder;
+  uint32_t *out = s_fc.full[y], *ui = s_fc.ui[y];
+  s_fc.mode[y] = p->bgmode & 7;
+  /* Lines with a window: the game turns to other tile maps for them. The map
+   * itself has two, by turns: a door that opens goes to the other. */
+  const int paper = (PPU_bgTilemapAdr(p, 0) & ~0x400) != 0x4800, text = PPU_bgTilemapAdr(p, 2) != 0x5800, was = s_fc.flat[y];
+  s_fc.flat[y] = (uint8_t)(paper || text);
+  if (was || paper || text) memset(ui, 0, sizeof s_fc.ui[y]);
+  int any = 0;
+  if (paper) memset(out, 0, sizeof s_fc.full[y]);
+  else {
+    /* 4, or 6 (people whose colours are never mixed). Smoke and mist mixed over
+     * the picture: who walks behind them is still seen. */
+    const int mist = !text && PPU_addSubscreen(p) && (PPU_mathEnabled(p) & 4);
+    for (int x = 0; x < 256; x++) {
+      const uint32_t c = src[x], who = (main[x] >> 8 & 13) == 4;
+      any |= (int)who;
+      out[x] = (c & 0xFF00u) | (c >> 16 & 255) | (c & 255) << 16 | (0xFF000000u - (who << 24));
+    }
+    if (mist) for (int x = 0; x < 256; x++) if ((main[x] >> 8 & 15) == 2 && (sub[x] >> 8 & 13) == 4) { any = 1; out[x] = (out[x] & 0xFFFFFFu) | (uint32_t)SOMEBODY << 24; }
+  }
+  if (paper || text) for (int x = 8; x < 248; x++) if (paper || (main[x] >> 8 & 15) == 2) {
+    ui[x] = BatRgb(src[x]) | 0xFF000000u;
+    out[x] = 0;
+  }
+  s_fc.any[y] = (uint8_t)any;
+  if (s_fc.redraw && !paper) {
+    if (any) {
+      uint32_t tmp[256];
+      PpuRedrawLineLayers(p, line, p->screenEnabled[0] & ~0x10, p->screenEnabled[1] & ~0x10, true, tmp);
+      for (int x = 0; x < 256; x++) s_fc.bg[y][x] = BatRgb(tmp[x]) | 0xFF000000u;
+    } else memcpy(s_fc.bg[y], out, sizeof s_fc.bg[y]);
+  }
+  if (y == 112) FieldMid(p);
+}
+
+static int Empty(uint32_t c)
+{
+  int far = 0;
+  for (int i = 0; i < 24; i += 8) far += abs((int)(c >> i & 255) - (int)(s_rel.nothing >> i & 255) * s_fc.lit / 15);
+  return far <= 36;
+}
+/* Several cores draw the lines, in any order: only now is it known who is who. */
+static void FieldOwn(void)
+{
+  for (int y = 0; y < 224; y++) if (s_fc.any[y]) for (int x = 0; x < 256; x++) if (s_fc.full[y][x] >> 24 == SOMEBODY)
+    s_fc.full[y][x] = (s_fc.full[y][x] & 0xFFFFFFu) | (uint32_t)(s_fc.own[y][x] ? s_fc.own[y][x] : NOBODY) << 24;
+  /* Whoever is in the middle, where the camera follows, and all but gone behind
+   * a roof or a cliff: a shadow of them shows through. */
+  for (int k = 0; k < s_fc.bodies; k++) {
+    const int mid = s_fc.body[k].x + s_fc.body[k].x1, foot = s_fc.body[k].foot;
+    if (mid < 244 || mid > 268 || foot < 108 || foot > 136) continue;
+    int all = 0, seen = 0, light = 0;
+    const int x0 = s_fc.body[k].x < 0 ? 0 : s_fc.body[k].x, y0 = s_fc.body[k].y < 0 ? 0 : s_fc.body[k].y;
+    for (int y = y0; y < s_fc.body[k].y1 && y < 224; y++) for (int x = x0; x < s_fc.body[k].x1 && x < 256; x++)
+      if (s_fc.own[y][x] == k + 1) {
+        const uint32_t c = s_fc.full[y][x], w = c >> 24;
+        all++; seen += w != 0 && w != NOBODY && w != UNPAINTED;
+        if (!Empty(c)) light += (int)((c & 255) + (c >> 8 & 255) + (c >> 16 & 255)) / 3;
+      }
+    /* Nor in the dark beyond a door: nothing stands there to hide behind. */
+    if (seen * 10 > all * 3 || light * 15 < all * 24 * (s_fc.lit ? s_fc.lit : 15)) continue;
+    if (all * 20 > (s_fc.body[k].x1 - x0) * (s_fc.body[k].y1 - y0) * 17) continue;      /* a door, a crate: not a person */
+    for (int y = y0; y < s_fc.body[k].y1 && y < 224; y++) for (int x = x0; x < s_fc.body[k].x1 && x < 256; x++) {
+      static const uint32_t blue[3] = {60, 100, 190};
+      const uint32_t c = s_fc.full[y][x];
+      if (s_fc.own[y][x] != k + 1 || c >> 24 != NOBODY || s_fc.flat[y] || Empty(c)) continue;
+      uint32_t o = (uint32_t)(k + 1) << 24;
+      for (int i = 0; i < 24; i += 8) o |= ((c >> i & 255) * 50 + blue[i / 8] * (uint32_t)s_fc.lit / 15 * 50) / 100 << i;
+      s_fc.full[y][x] = o;
+    }
+  }
+}
+
+/* ── the map, from the game's memory ────────────────────────────────────── */
+/* What the map looks like now. Returns whether its make-up changed. */
+static int FieldLook(void)
+{
+  const uint8_t *r = Ram();
+  RelIn *L = &s_look;
+  uint64_t k = 1469598103934665603u ^ (uint64_t)R16(F_MAP);
+  L->map = s_fl.map; L->set = r[F_SET]; L->on = s_fc.on;
+  L->w = r[F_SIZE] + 1; L->h = r[F_SIZE + 1] + 1 > REL_H ? REL_H : r[F_SIZE + 1] + 1; L->w2 = r[F_SIZE + 2] + 1; L->h2 = r[F_SIZE + 3] + 1;
+  for (int l = 0; l < 2; l++) L->chars[l] = (g_ppu->bgTileAdr >> l * 4 & 15) << 12;
+  for (int i = 0; i < 256; i++) {
+    const uint32_t c = g_ppu->cgram[i], v = (c & 31) | (c >> 5 & 31) << 8 | (c >> 10 & 31) << 16;
+    L->rgb[i] = 0xFF000000u | v << 3 | (v >> 2 & 0x070707u);     /* as the PPU does at full light */
+  }
+#define MIX(p, n) for (int i = 0; i < (n); i += 8) { uint64_t v; memcpy(&v, (p) + i, 8); k = (k ^ v) * 1099511628211u; k ^= k >> 29; }
+  for (int y = 0; y < L->h; y++) MIX(r + F_LAYOUT + y * 256, L->w)
+  for (int y = 0; y < REL_H && y < L->h2; y++) MIX(r + F_LAYOUT2 + y * 256, L->w2)
+  MIX(r + F_PROPS, 256)
+  MIX(r + F_TILES, 0x1000)
+#undef MIX
+  if (k == s_rel_key) return 0;
+  s_rel_key = k;
+  memcpy(L->lay[0], r + F_LAYOUT, sizeof L->lay[0]); memcpy(L->lay[1], r + F_LAYOUT2, sizeof L->lay[1]);
+  memcpy(L->prop, r + F_PROPS, sizeof L->prop);
+  /* the entrances: a pointer for each map, then six bytes each, place first */
+  const uint8_t *to = SnesRomPtr(0xDFBB00);
+  const int from = to[L->map * 2] | to[L->map * 2 + 1] << 8, end = to[L->map * 2 + 2] | to[L->map * 2 + 3] << 8;
+  L->doors = 0;
+  if (end < 0x2000) for (int i = from; i < end && L->doors < 64; i += 6, L->doors++) { L->door[L->doors][0] = to[i]; L->door[L->doors][1] = to[i + 1]; }
+  memcpy(L->tile[0], r + F_TILES, sizeof L->tile[0]); memcpy(L->tile[1], r + F_TILES2, sizeof L->tile[1]);
+  return 1;
+}
+static int LiveDot(int l, int x, int y, int *over)         /* the colour's number there, now; 0: none */
+{
+  const RelIn *L = &s_look;
+  const int m = L->lay[l][(y >> 4) & ((l ? L->h2 : L->h) - 1) & (REL_H - 1)][(x >> 4) & ((l ? L->w2 : L->w) - 1)];
+  const int e = L->tile[l][(y >> 3 & 1) << 9 | (x >> 3 & 1) << 8 | m];
+  const uint16_t *v = &g_ppu->vram[(L->chars[l] + (e & 1023) * 16 + (e & 0x8000 ? 7 - (y & 7) : y & 7)) & 0x7FF7];
+  const int b = e & 0x4000 ? x & 7 : 7 - (x & 7);
+  const int c = (v[0] >> b & 1) | (v[0] >> (b + 8) & 1) << 1 | (v[8] >> b & 1) << 2 | (v[8] >> (b + 8) & 1) << 3;
+  *over = e & 0x2000;
+  return c ? (e >> 10 & 7) << 4 | c : 0;
+}
+static uint32_t FieldDot(int x, int y, int dx, int dy)     /* one point of the map; 0: no layer has any */
+{
+  int pa = 0, pb = 0;
+  const int a = s_fc.on & 1 ? LiveDot(0, x, y, &pa) : 0, b = s_fc.on & 2 ? LiveDot(1, x + dx, y + dy, &pb) : 0;
+  return a && (!b || pa || !pb) ? s_look.rgb[a] : b ? s_look.rgb[b] : 0;
+}
+/* What cannot be told from the data, said here: in map, tiles x0..x1, y0..y1
+ * (only those with BG1 tile `tile`, unless -1) are of this kind. KEEP: the map
+ * stays as the game draws it. */
+enum { FIX_BUILT = 8, FIX_KEEP = 9 };
+typedef struct { int16_t map; uint8_t kind, x0, y0, x1, y1; int16_t tile; } FieldFix;
+static const FieldFix kFix[] = {
+#include "qol_field_fixes.inc"
+};
+static const FieldFix *s_fix = kFix;
+static int s_fixes = sizeof kFix / sizeof *kFix;
+static void FieldFixes(Relief *r, int map)
+{
+#ifndef __SWITCH__
+  static int asked;                                        /* FF6_FIX=file: others, while working them out */
+  if (!asked++ && getenv("FF6_FIX")) {
+    static FieldFix own[4096];
+    FILE *f = fopen(getenv("FF6_FIX"), "r");
+    char line[256];
+    s_fix = own; s_fixes = 0;
+    while (f && s_fixes < 4096 && fgets(line, sizeof line, f)) {
+      int m, k, a, b, c, d, t;
+      if (sscanf(line, " { %d , %d , %d , %d , %d , %d , %d }", &m, &k, &a, &b, &c, &d, &t) == 7)
+        own[s_fixes++] = (FieldFix){(int16_t)m, (uint8_t)k, (uint8_t)a, (uint8_t)b, (uint8_t)c, (uint8_t)d, (int16_t)t};
+    }
+    if (f) fclose(f);
+  }
+#endif
+  r->keep = 0;
+  for (int i = 0; i < s_fixes; i++) {
+    const FieldFix *f = &s_fix[i];
+    if (f->map != map) continue;
+    if (f->kind == FIX_KEEP) { r->keep = 1; continue; }
+    if (f->kind == FIX_BUILT) { r->rock = 0; continue; }
+    for (int y = f->y0; y <= f->y1 && y < r->h; y++) for (int x = f->x0; x <= f->x1 && x < r->w; x++)
+      if (f->tile < 0 || (r->look[y][x] & 255) == f->tile) r->kind[y][x] = f->kind;
+  }
+}
+/* Caves and mountains, by the game's set of tiles: rock, not buildings. */
+static int FieldRock(int set)
+{
+#ifndef __SWITCH__
+  const char *e = getenv("FF6_ROCK");
+  if (e) return strtoull(e, NULL, 0) >> set & 1;
+#endif
+  return 0x1081a019240ull >> set & 1;                      /* 6 9 12 15 16 25 27 28 35 40 */
+}
+/* Vector, its factories, Kefka's tower, the opera: floors level, everything else low and straight. */
+static int FieldBuilt(int set) { return 0x3089204000ull >> set & 1; }   /* 14 21 24 27 31 36 37 */
+static int SDLCALL ReliefWork(void *p)
+{
+#ifdef __SWITCH__
+  svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 1u << 2);     /* as for the world map's model */
+  svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
+#endif
+  const Uint32 t0 = SDL_GetTicks();
+  Relief *r = p;
+  ReliefKinds(r, &s_look_next);
+  r->rock = FieldRock(s_look_next.set);
+  r->level = FieldBuilt(s_look_next.set);
+  if (r->level) r->rock = 0;
+  FieldFixes(r, s_look_next.map);
+  ReliefMouths(r, &s_look_next);
+  ReliefLook(r, &s_look_next);
+  ReliefSolve(r);
+  ReliefObjects(r, &s_look_next);
+  fprintf(stderr, "[voxel] field %d ready in %u ms: %d quads%s\n", s_look_next.map, (unsigned)(SDL_GetTicks() - t0), r->quads, r->lost ? ", some lost" : "");
+  SDL_AtomicSet(&s_rel_done, 1);
+  return 0;
+}
+static void ReliefTake(void)
+{
+  if (s_rel_thread) SDL_WaitThread(s_rel_thread, NULL);
+  s_rel_thread = NULL;
+  RelV *old = s_rel.v;                                     /* the graphics card has its own copy */
+  s_rel = s_rel_next;
+  s_rel_next.v = old;
+  s_rel_map = s_look_next.map;
+  s_rel_new = 1;
+}
+static void FieldRelief(void)
+{
+  static int waiting;                                      /* changed again while the last was being worked out */
+  if (s_rel_thread) { if (SDL_AtomicGet(&s_rel_done)) ReliefTake(); }
+  if (FieldLook()) waiting = 1;
+  if (!waiting || s_rel_thread || s_look.w > REL_W || (s_rel_new && s_rel_map == s_fl.map && !s_rel.keep)) return;
+  waiting = 0;
+  memcpy(&s_look_next, &s_look, sizeof s_look);
+  memcpy(s_look_next.vram, g_ppu->vram, 0x10000);
+  memcpy(s_look_next.vram + 0x8000, g_ppu->vram, 32);
+  SDL_AtomicSet(&s_rel_done, 0);
+#if SNESRECOMP_SDL3
+  if (!s_wait) s_rel_thread = SDL_CreateThread(ReliefWork, "relief", &s_rel_next);
+#else
+  if (!s_wait) s_rel_thread = SDL_CreateThreadWithStackSize(ReliefWork, "relief", 1 << 18, &s_rel_next);
+#endif
+  if (!s_rel_thread) { ReliefWork(&s_rel_next); ReliefTake(); }
+}
+static float FieldHeight(float x, float y)                 /* of the ground drawn there */
+{
+  if (s_rel.rock) return ReliefSkin(&s_rel, x - floorf(x / (float)(s_rel.w * 16)) * (float)(s_rel.w * 16), y - floorf(y / (float)(s_rel.h * 16)) * (float)(s_rel.h * 16));
+  const int tx = (int)floorf(x / 16) & (s_rel.w - 1), ty = (int)floorf(y / 16) & (s_rel.h - 1);
+  for (int d = 0; d < 5; d++) for (int s = 1; s >= -1; s -= 2) {       /* a foot behind a wall: the floor near it */
+    const int Y = ty + d * s;
+    if (Y >= 0 && Y < s_rel.h && s_rel.kind[Y][tx] == REL_FLOOR) return s_rel.lo[Y][tx];
+  }
+  return s_rel.lo[ty][tx];
+}
+
+/* After each game frame. Returns 1 while on such a map. */
+static int FieldFrame(void)
+{
+  const int in = s_fld_on && !s_fld_failed && SnesOpenGLScene && QolVoxelAvailable() && !QolWidescreenEnabled() && InField();
+  if (!in) { s_fc.thrift = s_fc.redraw = s_fc.seen = s_fl.valid = s_fl.tick = 0; return 0; }
+  PpuLineLayersHook = FieldLine;
+  PpuLineWantedHook = FieldWants;
+  s_fl.tick++;
+  return 1;
+}
+/* How the picture's colours compare with the map's own: fades, mist, night. */
+static uint8_t s_dim[REL_H][REL_W];                        /* 255: a tile of a room the old screen shows nothing of */
+static int s_dim_new;
+static void FieldPage(void)
+{
+  const int dx = s_fl.x2 - s_fl.x, dy = s_fl.y2 - s_fl.y;
+  float mine[3] = {1, 1, 1}, theirs[3] = {1, 1, 1}, off = 0, all = 1;
+  static uint8_t c0[200][3], c1[200][3];
+  int n = 0, bare = 0, apart = 0;
+  for (int y = 12; y < 216; y += 17) for (int x = 13; x < 246; x += 19) {
+    if (n >= 200 || s_fc.flat[y] || s_fc.full[y][x] >> 24 != NOBODY) continue;
+    const uint32_t a = FieldDot(s_fl.x + x, s_fl.y + y, dx, dy), b = s_fc.full[y][x];
+    if (!a) { bare++; continue; }
+    for (int k = 0; k < 3; k++) { c0[n][k] = (uint8_t)(a >> k * 8); c1[n][k] = (uint8_t)(b >> k * 8); mine[k] += c0[n][k]; theirs[k] += c1[n][k]; }
+    if (s_fc.lit == 15 && (a ^ b) & 0xFFFFFF && !s_fc.odd[y >> 4]) { s_fc.odd[y >> 4] = 8; apart++; }
+    n++;
+  }
+  /* Behind the layers there is one plain colour. Where the game lets it be seen
+   * (a sky), it goes on; else it was never meant to be. */
+  s_fl.back = bare > 6 ? s_look.rgb[0] : s_rel.nothing;
+  float g[3];
+  for (int k = 0; k < 3; k++) { g[k] = theirs[k] / mine[k]; if (g[k] > 2) g[k] = 2; }
+  for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) { off += fabsf(c0[i][k] * g[k] - c1[i][k]); all += c1[i][k]; }
+  const float bad = off / all, conf = bad < .18f ? 1 : bad > .5f ? 0 : (.5f - bad) / .32f;
+  for (int k = 0; k < 3; k++) s_fl.gain[k] = g[k];
+  static int settled;                                      /* the first picture with light in it decides */
+  if (s_fl.fresh) settled = 0;
+  if (all > n * 3 * 4) { s_fl.conf = settled ? s_fl.conf + (conf - s_fl.conf) * .15f : conf; settled = 1; }
+  else if (!settled) s_fl.conf = 0;
+  s_fc.redraw = settled && s_fl.conf < .9f;                /* mist: what is behind people has to be drawn */
+  /* Where memory gives the very same colours, most lines need no painting. All
+   * of them are, now and then, to see whether that still holds everywhere. */
+  static int left;
+  const int whole = !s_fc.thrift;
+  int same = s_fc.lit == 15 && !s_fc.redraw && !s_fl.fresh && n + bare > 60 && !apart && SnesOpenGLSceneShown;
+  if (s_fl.fresh) memset(s_fc.odd, 0, sizeof s_fc.odd);
+  if (same && whole) {
+    uint8_t odd[14] = {0};
+    for (int y = s_fl.frame % 3; y < 224; y += 3) for (int x = 8 + s_fl.frame / 3 % 3; x < 248 && !odd[y >> 4]; x += 3) {
+      if (s_fc.full[y][x] >> 24 != NOBODY || s_fc.flat[y]) continue;
+      const uint32_t a = FieldDot(s_fl.x + x, s_fl.y + y, dx, dy);
+      odd[y >> 4] = ((a ? a : s_look.rgb[0]) ^ s_fc.full[y][x]) & 0xFFFFFF ? 8 : 0;
+    }
+    int some = 0;
+    for (int i = 0; i < 14; i++) { if (odd[i]) s_fc.odd[i] = 8; else if (s_fc.odd[i]) s_fc.odd[i]--; some += s_fc.odd[i] > 0; }
+    same = some < 12;
+  }
+  /* Saved games' little pictures come from the game's own: whole once the map stops. */
+  static int px, py, moved;
+  const int go = px != s_fl.x || py != s_fl.y;
+  px = s_fl.x; py = s_fl.y;
+  if (moved && !go) same = 0;
+  moved = go;
+  if (!same) s_fc.thrift = 0;
+  else if (whole) { s_fc.thrift = 1; left = 30; s_fc.mix[1] = s_fc.mix[0]; }
+  else if (--left <= 0) s_fc.thrift = 0;
+  static uint8_t near[REL_W * REL_H + 1];                  /* rooms the old screen shows */
+  uint8_t now[sizeof near] = {0};
+  for (int y = 24; y < 208; y += 8) for (int x = 24; x < 240; x += 8)
+    now[s_rel.room[(s_fl.y + y) >> 4 & (s_rel.h - 1)][(s_fl.x + x) >> 4 & (s_rel.w - 1)]] = 1;
+  now[0] = 1;
+  if (!s_rel_new && !memcmp(now, near, sizeof near)) return;
+  memcpy(near, now, sizeof near);
+  for (int y = 0; y < s_rel.h; y++) for (int x = 0; x < s_rel.w; x++) s_dim[y][x] = near[s_rel.room[y][x]] ? 0 : 255;
+  s_dim_new = 1;
+}
+static int FieldScroll(int a, int reg)                     /* the game's own number, with what shakes the screen */
+{
+  const int v = (int16_t)R16(a);
+  return v + (int8_t)(reg - v);
+}
+/* Before showing. */
+static int FieldReady(void)
+{
+  if (!s_fl.tick || !s_fc.seen) return s_fl.valid && s_fl.tick - s_fl.last < 8;
+  s_fl.last = s_fl.tick;
+  s_fc.seen = 0;
+  FieldOwn();
+  s_fl.valid = 0;
+  if (!Ram()[F_SIZE] || !Ram()[F_SIZE + 1]) return 0;
+  int plain = 0;
+  for (int y = 0; y < 224; y += 8) plain += s_fc.mode[y] == 1;
+  if (plain < 20) return 0;
+  s_fl.map = R16(F_MAP) & 0x1FF;
+  s_fl.lit = s_fc.lit / 15.0f;
+  s_fl.x = FieldScroll(F_SCROLL, s_fc.h1); s_fl.y = FieldScroll(F_SCROLL + 4, s_fc.v1) + 1;
+  s_fl.x2 = FieldScroll(F_SCROLL2, s_fc.h2); s_fl.y2 = FieldScroll(F_SCROLL2 + 4, s_fc.v2) + 1;
+  /* A map is loaded in the dark, in no order: look at it again once it is lit. */
+  static int map = -1, dark = 1;
+  s_fl.fresh = map != s_fl.map || (dark && s_fc.lit);
+  if (s_fl.fresh) s_rel_key = 0;
+  map = s_fl.map; dark = !s_fc.lit;
+  if (s_fc.lit) FieldRelief();
+  if (s_fl.hide && s_rel_map == s_fl.map) s_fl.fresh = 1;                /* its first picture */
+  s_fl.hide = s_rel_map != s_fl.map;
+  if (s_fc.lit && !s_fl.hide) FieldPage();
+  else if (!s_fc.lit) s_fl.gain[0] = s_fl.gain[1] = s_fl.gain[2] = 0;       /* dark in the old screen: dark around it */
+  if (s_rel.keep) return 0;
+  s_fl.valid = 1;
+  s_fl.frame++;
+  return 1;
+}
+
+/* ── drawing ────────────────────────────────────────────────────────────── */
+#define FLD_S 1.41421356f                                  /* seen from 45 degrees, ground and fronts keep their size */
+#define GLSL_FLD(...) "#version 330 core\n" #__VA_ARGS__
+/* The piece of map around the old screen, flat: the game's picture where there
+ * is one, else painted from its memory (tile map, drawings, colours). Beside it
+ * the same without what stands: the ground a thing hides. */
+static const char kPageV[] = GLSL(void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1., 0., 1.); });
+static const char kPageF[] = GLSL_FLD(
+  layout(location = 0) out vec4 o; layout(location = 1) out vec4 u;
+  uniform sampler2D uFull; uniform sampler2D uBg; uniform usampler2D uWord; uniform usampler2D uVram; uniform sampler2D uRgb;
+  uniform sampler2D uDots; uniform sampler2D uRoom; uniform usampler2D uUnder;
+  uniform ivec2 uOrg; uniform ivec2 uWin; uniform ivec2 uFar; uniform ivec4 uSize; uniform ivec4 uChars; uniform vec4 uGain; uniform vec3 uBack; uniform int uRedraw;
+  int dot4(int e, int chars, ivec2 p) {
+    if ((e & 0x4000) != 0) p.x = 7 - p.x;
+    if ((e & 0x8000) != 0) p.y = 7 - p.y;
+    int a = (chars + (e & 1023) * 16 + p.y) & 0x7FFF; int b = 7 - p.x;
+    int v = int(texelFetch(uVram, ivec2(a & 127, a >> 7), 0).r) >> b; a += 8;
+    int w = int(texelFetch(uVram, ivec2(a & 127, a >> 7), 0).r) >> b;
+    int c = (v & 1) | (v >> 7 & 2) | (w & 1) << 2 | (w >> 5 & 8);
+    return c == 0 ? 0 : (e >> 10 & 7) << 4 | c;
+  }
+  vec3 rgb(int c) { return texelFetch(uRgb, ivec2(c, 0), 0).rgb; }
+  int look(ivec2 m, out int low) {
+    ivec2 p = m & (uSize.xy - 1); ivec2 q = (m + uFar) & (uSize.zw - 1);
+    int ea = int(texelFetch(uWord, p >> 3, 0).r); int eb = int(texelFetch(uWord, q >> 3, 0).g);
+    int a = uChars.z != 0 ? dot4(ea, uChars.x, p & 7) : 0; int b = uChars.w != 0 ? dot4(eb, uChars.y, q & 7) : 0;
+    bool near = a != 0 && (b == 0 || (ea & 0x2000) != 0 || (eb & 0x2000) == 0);
+    low = near ? b : a; return near ? a : b;
+  }
+  void main() {
+    ivec2 m = ivec2(gl_FragCoord.xy) + uOrg; ivec2 p = m & (uSize.xy - 1); int low; int top = look(m, low);
+    bool stands = texelFetch(uDots, p, 0).r > 0.;
+    vec3 c = top != 0 ? rgb(top) : uBack; vec3 g = c;
+    if (stands) {
+      ivec2 at = ivec2(texelFetch(uUnder, p >> 4, 0).rg); g = c * .3;
+      if (at.x == 254) { if (low != 0) g = rgb(low); }
+      else if (at.y != 255) { int o; int v = look((m & ~15) + (at - (p >> 4)) * 16 + (m & 15), o); if (v != 0) g = rgb(v); }
+    }
+    if (texelFetch(uRoom, p >> 4, 0).r > .5) c = g = uBack;
+    vec2 f = vec2(m - uWin) + .5; vec2 e = min(f - vec2(8., 9.), vec2(248., 214.) - f); float inside = min(e.x, e.y);
+    float far = clamp(-inside / 100., 0., 1.);
+    vec3 k = uGain.rgb * mix(1. - smoothstep(0., .16, far), 1., uGain.a);
+    c *= k; g *= k;
+    if (inside > 0.) {
+      ivec2 s = m - uWin; vec4 v = texelFetch(uFull, s, 0); int who = int(v.a * 255. + .5);
+      float soft = smoothstep(0., 1. + 22. * (1. - uGain.a), inside);
+      if (who != 255 && who != 0 && uRedraw != 0) { v = texelFetch(uBg, s, 0); who = 255; }
+      if (who == 253) { v = vec4(top != 0 ? rgb(top) : rgb(0), 1.); who = 255; }
+      if (who == 255) { c = mix(c, v.rgb, soft); if (!stands) g = c; }
+    }
+    o = vec4(c, 1.); u = vec4(g, 1.);
+  });
+static const char kGroundV[] = GLSL(
+  layout(location = 0) in vec3 aP; layout(location = 1) in vec2 aT; layout(location = 2) in vec2 aL; uniform mat4 uVP; uniform vec4 uOff; out vec2 t; out float l; flat out float id;
+  void main() { t = aT / 8. + uOff.zw; l = aL.x / 128.; id = aL.y; gl_Position = uVP * vec4(aP * vec3(.125, .17677670, .17677670) + vec3(uOff.x, 0., uOff.y), 1.); });
+static const char kGroundF[] = GLSL_FLD(
+  in vec2 t; in float l; flat in float id; out vec4 o; uniform sampler2D uTop; uniform sampler2D uLow; uniform sampler2D uDots; uniform vec2 uOrg; uniform vec3 uSize;
+  void main() {
+    vec2 w = fwidth(t); float shade = l; vec3 c;
+    vec2 i = floor(t - .5) + .5; vec2 f = t - i; vec2 q = (i + clamp((f - .5) / max(w, vec2(1e-3)) + .5, 0., 1.) - uOrg) / vec2(512., 384.);
+    if (id > .5 && id < 254.5) {
+      if (abs(texelFetch(uDots, ivec2(floor(t)) & (ivec2(uSize.xy) - 1), 0).r * 255. - id) > .5) discard;
+      c = texture(uTop, q).rgb;
+    } else if (id < .5) c = texture(uTop, (floor(t) + .5 - uOrg) / vec2(512., 384.)).rgb;
+    else { vec2 d = texture(uDots, t / vec2(2048., 1024.)).rg; if (d.r > .99) discard; c = texture(uLow, q).rgb; shade *= d.g; }
+    if (uSize.z < .5) { vec2 d = min(t, uSize.xy - t); shade *= clamp(min(d.x, d.y) / 26., 0., 1.); }
+    vec2 h = fract(t);                                       /* every dot a small block: lit above, shaded below */
+    float b1 = clamp((.2 - h.y) / max(w.y, .05) + .5, 0., 1.) - clamp((h.y - .8) / max(w.y, .05) + .5, 0., 1.);
+    float b2 = clamp((.2 - h.x) / max(w.x, .05) + .5, 0., 1.) - clamp((h.x - .8) / max(w.x, .05) + .5, 0., 1.);
+    if (id > .5) c *= 1. + (b1 * .10 + b2 * .05) * clamp(1.6 - 2. * max(w.x, w.y), 0., 1.);
+    o = vec4(c * shade, 1.); });
+static const char kBodyV[] = GLSL(
+  uniform mat4 uVP; uniform vec4 uBox; uniform vec3 uFoot; out vec2 t;
+  void main() { vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1); t = mix(uBox.xy, uBox.zw, q);
+    gl_Position = uVP * vec4(t.x + uFoot.x, uFoot.y - t.y * 1.41421356, uFoot.z, 1.); });
+static const char kBodyF[] = GLSL_FLD(
+  in vec2 t; out vec4 o; uniform sampler2D uT; uniform float uWho;
+  void main() {
+    vec2 i = floor(t); vec4 c = texelFetch(uT, ivec2(i), 0);
+    if (abs(c.a * 255. - uWho) > .5) discard;
+    o = vec4(c.rgb, 1.); });
+static GLint FU(int p, const char *n) { return glGetUniformLocation(s_fld_prog[p], n); }
+enum { FLD_QUADS = 16383 };                                /* in one go: what 16 bits can count */
+static GLuint Table(GLenum kind, int w, int h, GLenum fmt, GLenum type)      /* read dot by dot, not as a picture */
+{
+  GLuint t;
+  glGenTextures(1, &t);
+  glBindTexture(GL_TEXTURE_2D, t);
+  glTexImage2D(GL_TEXTURE_2D, 0, (GLint)kind, w, h, 0, fmt, type, NULL);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  return t;
+}
+static void FieldInit(void)
+{
+  s_fld_prog[F_GROUND] = Program(kGroundV, kGroundF, "field ground");
+  s_fld_prog[F_BODY] = Program(kBodyV, kBodyF, "field body");
+  s_fld_prog[F_PAGE] = Program(kPageV, kPageF, "field page");
+  s_fld_full = Blank(256, 224, GL_NEAREST);
+  s_fld_bg = Blank(256, 224, GL_NEAREST);
+  s_fld_ui = Blank(256, 224, GL_LINEAR);
+  s_fld_dots = Table(GL_RG8, REL_PW, REL_PH, GL_RG, GL_UNSIGNED_BYTE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+  s_fld_word = Table(GL_RG16UI, 512, REL_H * 2, GL_RG_INTEGER, GL_UNSIGNED_SHORT);
+  s_fld_vram = Table(GL_R16UI, 128, 256, GL_RED_INTEGER, GL_UNSIGNED_SHORT);
+  s_fld_rgb = Table(GL_RGBA8, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE);
+  s_fld_room = Table(GL_R8, REL_W, REL_H, GL_RED, GL_UNSIGNED_BYTE);
+  s_fld_under = Table(GL_RG8UI, REL_W, REL_H, GL_RG_INTEGER, GL_UNSIGNED_BYTE);
+  glGenFramebuffers(1, &s_fld_fb);
+  glBindFramebuffer(GL_FRAMEBUFFER, s_fld_fb);
+  for (int i = 0; i < 2; i++) {
+    s_fld_page[i] = Blank(FLD_W, FLD_H, GL_LINEAR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, (GLenum)(GL_COLOR_ATTACHMENT0 + i), GL_TEXTURE_2D, s_fld_page[i], 0);
+  }
+  static const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+  glDrawBuffers(2, both);
+  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) s_fld_failed = 1;
+  glGenVertexArrays(1, &s_fld_vao); glGenBuffers(1, &s_fld_vbo); glGenBuffers(1, &s_fld_ebo);
+  glBindVertexArray(s_fld_vao);
+  uint16_t *ix = malloc(FLD_QUADS * 6 * 2);
+  if (!ix) { s_fld_failed = 1; return; }
+  for (int i = 0; i < FLD_QUADS; i++) for (int k = 0; k < 6; k++) ix[i * 6 + k] = (uint16_t)(i * 4 + "\0\1\2\2\1\3"[k]);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s_fld_ebo);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, FLD_QUADS * 12, ix, GL_STATIC_DRAW);
+  free(ix);
+  glBindBuffer(GL_ARRAY_BUFFER, s_fld_vbo);
+  glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_SHORT, GL_FALSE, sizeof(RelV), (void *)0);
+  glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_SHORT, GL_FALSE, sizeof(RelV), (void *)6);
+  glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(RelV), (void *)10);
+  if (s_failed) { s_failed = 0; s_fld_failed = 1; }
+  s_fld_ready = 1;
+}
+/* To the graphics card, only what is not there yet. */
+static void FieldUpload(void)
+{
+  static uint64_t key;
+  static uint32_t rgb[256], held[2][224][256];
+  static uint16_t vram[0x8000];
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  if (s_rel_new) {
+    glBindBuffer(GL_ARRAY_BUFFER, s_fld_vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)s_rel.quads * 4 * sizeof(RelV)), s_rel.v, GL_STATIC_DRAW);
+    glBindTexture(GL_TEXTURE_2D, s_fld_dots);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, REL_PW);
+    static uint32_t rows[REL_H];
+    static int wide;                                       /* a door opens: only its rows are new */
+    for (int y = 0; y < s_rel.h; y++) {
+      int n = 0;
+      while (y + n < s_rel.h && (wide != s_rel.w || rows[y + n] != g_relief_rows[y + n])) { rows[y + n] = g_relief_rows[y + n]; n++; }
+      if (n) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y * 16, s_rel.w * 16, n * 16, GL_RG, GL_UNSIGNED_BYTE, g_relief_dots[y * 16]);
+      y += n;
+    }
+    if (wide != s_rel.w) memset(rows + s_rel.h, 0, sizeof(uint32_t) * (size_t)(REL_H - s_rel.h));
+    wide = s_rel.w;
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glBindTexture(GL_TEXTURE_2D, s_fld_under);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, REL_W, REL_H, GL_RG_INTEGER, GL_UNSIGNED_BYTE, s_rel.under);
+    s_rel_new = 0;
+  }
+  if (s_dim_new) {
+    glBindTexture(GL_TEXTURE_2D, s_fld_room);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, REL_W, REL_H, GL_RED, GL_UNSIGNED_BYTE, s_dim);
+    s_dim_new = 0;
+  }
+  if (key != s_rel_key) {
+    static uint16_t word[REL_H * 2][512][2];
+    key = s_rel_key;
+    for (int l = 0; l < 2; l++) for (int y = 0; y < REL_H * 2; y++) for (int x = 0; x < 512; x++)
+      word[y][x][l] = s_look.tile[l][(y & 1) << 9 | (x & 1) << 8 | s_look.lay[l][y >> 1][x >> 1]];
+    glBindTexture(GL_TEXTURE_2D, s_fld_word);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, REL_H * 2, GL_RG_INTEGER, GL_UNSIGNED_SHORT, word);
+  }
+  if (memcmp(rgb, s_look.rgb, sizeof rgb)) {
+    memcpy(rgb, s_look.rgb, sizeof rgb);
+    glBindTexture(GL_TEXTURE_2D, s_fld_rgb);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgb);
+  }
+  /* Drawings the game moves: water, fire. In one piece, from the first changed row to the last. */
+  int a = 256, b = -1;
+  for (int l = 0; l < 2; l++) for (int y = s_look.chars[l] >> 7, end = y + 128; y < end; y++)
+    if (memcmp(vram + (y & 255) * 128, g_ppu->vram + (y & 255) * 128, 256)) { if ((y & 255) < a) a = y & 255; if ((y & 255) > b) b = y & 255; }
+  if (b >= a) {
+    memcpy(vram + a * 128, g_ppu->vram + a * 128, (size_t)(b - a + 1) * 256);
+    glBindTexture(GL_TEXTURE_2D, s_fld_vram);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, a, 128, b - a + 1, GL_RED_INTEGER, GL_UNSIGNED_SHORT, vram + a * 128);
+  }
+  Refresh(s_fld_full, 256, 224, (const uint8_t *)s_fc.full, (uint8_t *)held[0]);
+  if (s_fc.redraw) Upload(s_fld_bg, 256, 224, (const uint8_t *)s_fc.bg);
+  Refresh(s_fld_ui, 256, 224, (const uint8_t *)s_fc.ui, (uint8_t *)held[1]);
+}
+/* Where the game itself shows the map coming round again, so does this;
+ * elsewhere its rim fades out. */
+static void FieldLand(int wrap)
+{
+  static GLsizei count[REL_CW * REL_CH];
+  static GLint base[REL_CW * REL_CH];
+  static const void *first[REL_CW * REL_CH];               /* all zero: the shared index list */
+  const int W = s_rel.w * 16, H = s_rel.h * 16, x0 = s_fl.x - FLD_X + 8, y0 = s_fl.y - FLD_Y + 4, x1 = x0 + FLD_W - 16, y1 = y0 + FLD_H - 8;
+  for (int oy = wrap ? -1 : 0; oy <= wrap; oy++) for (int ox = wrap ? -1 : 0; ox <= wrap; ox++) {
+    int n = 0;
+    for (int cy = 0; cy < H / 128; cy++) for (int cx = 0; cx < (W + 127) / 128; cx++) {
+      const int X = cx * 128 + ox * W, Y = cy * 128 + oy * H, c = cy * REL_CW + cx, q = s_rel.start[c + 1] - s_rel.start[c];
+      if (!q || X + 160 < x0 || X - 32 > x1 || Y + 160 < y0 || Y - 32 > y1) continue;
+      count[n] = (q > FLD_QUADS ? FLD_QUADS : q) * 6; base[n++] = s_rel.start[c] * 4; s_quads += q;
+    }
+    if (!n) continue;
+    glUniform4f(FU(F_GROUND, "uOff"), (float)(ox * W), (float)(oy * H) * FLD_S, (float)(ox * W), (float)(oy * H));
+    s_multi(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, first, n, base);
+  }
+}
+#ifndef __SWITCH__
+/* FF6_SHOT=dir: one picture of every place the game goes to, once it has settled. */
+static void FieldShot(int dw, int dh)
+{
+  static const char *dir;
+  static int asked, map = -1, n;
+  if (!asked) { asked = 1; dir = getenv("FF6_SHOT"); }
+  if (!dir) return;
+  const int now = s_fl.map << 16 | Ram()[0x1FC0] << 8 | Ram()[0x1FC1];
+  if (now != map) { map = now; n = s_fl.tick; }
+  if (n < 0 || s_fl.tick - n < 110 || s_fl.hide) return;
+  n = -1;
+  char name[512];
+  snprintf(name, sizeof name, "%s/m%03d_%d_%d.ppm", dir, s_fl.map, now >> 8 & 255, now & 255);
+  uint8_t *px = malloc((size_t)dw * (size_t)dh * 3);
+  FILE *f = px ? fopen(name, "wb") : NULL;
+  if (f) {
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, dw, dh, GL_RGB, GL_UNSIGNED_BYTE, px);
+    fprintf(f, "P6 %d %d 255\n", dw, dh);
+    for (int y = dh - 1; y >= 0; y--) fwrite(px + y * dw * 3, 3, (size_t)dw, f);
+    fclose(f);
+  }
+  free(px);
+  snprintf(name, sizeof name, "%s/../flat/m%03d_%d_%d.ppm", dir, s_fl.map, now >> 8 & 255, now & 255);
+  if ((f = fopen(name, "wb"))) {                           /* and the game's own, without people */
+    fprintf(f, "P6 256 224 255\n");
+    for (int y = 0; y < 224; y++) for (int x = 0; x < 256; x++) fwrite(&s_fc.full[y][x], 3, 1, f);
+    fclose(f);
+  }
+  int kinds[4] = {0};
+  float top = 0;
+  for (int y = 0; y < s_rel.h; y++) for (int x = 0; x < s_rel.w; x++) { kinds[s_rel.kind[y][x]]++; if (s_rel.hi[y][x] > top) top = s_rel.hi[y][x]; }
+  fprintf(stderr, "[shot] floor %d solid %d void %d flat %d top %.0f ", kinds[0], kinds[1], kinds[2], kinds[3], top);
+  fprintf(stderr, "[shot] %d %d %d conf=%.2f gain=%.2f %.2f %.2f lit=%.2f bodies=%d quads=%d h=%.0f\n", s_fl.map, now >> 8 & 255, now & 255,
+          s_fl.conf, s_fl.gain[0], s_fl.gain[1], s_fl.gain[2], s_fl.lit, s_fc.bodies, s_quads, s_fl.h);
+}
+#endif
+static int FieldScene(int dw, int dh, int w, int h)
+{
+  if (!s_fld_ready) FieldInit();
+  if (!s_bat_ready) BatInit();
+  if (s_fld_failed) return 0;
+  if (s_fl.hide) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, dw, dh);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+#ifndef __SWITCH__
+    FieldShot(dw, dh);
+#endif
+    return 1;
+  }
+  FieldUpload();
+  glDisable(GL_BLEND);
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_CULL_FACE);
+  glBindFramebuffer(GL_FRAMEBUFFER, s_fld_fb);
+  glViewport(0, 0, FLD_W, FLD_H);
+  glUseProgram(s_fld_prog[F_PAGE]);
+  const GLuint use[8] = {s_fld_full, s_fld_bg, s_fld_word, s_fld_vram, s_fld_rgb, s_fld_dots, s_fld_room, s_fld_under};
+  static const char *const name[8] = {"uFull", "uBg", "uWord", "uVram", "uRgb", "uDots", "uRoom", "uUnder"};
+  for (int i = 0; i < 8; i++) { Bind(i, use[i]); glUniform1i(FU(F_PAGE, name[i]), i); }
+  const uint32_t nothing = s_fl.back;
+  glUniform2i(FU(F_PAGE, "uOrg"), s_fl.x - FLD_X, s_fl.y - FLD_Y);
+  glUniform2i(FU(F_PAGE, "uWin"), s_fl.x, s_fl.y);
+  glUniform2i(FU(F_PAGE, "uFar"), s_fl.x2 - s_fl.x, s_fl.y2 - s_fl.y);
+  glUniform4i(FU(F_PAGE, "uSize"), s_look.w * 16, s_look.h * 16, s_look.w2 * 16, (s_look.h2 > REL_H ? REL_H : s_look.h2) * 16);
+  glUniform4i(FU(F_PAGE, "uChars"), s_look.chars[0], s_look.chars[1], s_fc.on & 1, s_fc.on & 2);
+  glUniform4f(FU(F_PAGE, "uGain"), s_fl.gain[0], s_fl.gain[1], s_fl.gain[2], s_fl.conf);
+  glUniform3f(FU(F_PAGE, "uBack"), (nothing & 255) / 255.0f, (nothing >> 8 & 255) / 255.0f, (nothing >> 16 & 255) / 255.0f);
+  glUniform1i(FU(F_PAGE, "uRedraw"), s_fc.redraw);
+  glBindVertexArray(s_vao);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+
+  /* ── camera: the middle of the old screen stays where it was ── */
+  const float cx = s_fl.x + 128.0f, cy = s_fl.y + 112.0f, want = FieldHeight(cx, cy);
+  static int map, frame;
+  s_fl.h = map != s_fl.map || s_fl.frame > frame + 8 ? want : s_fl.h + (want - s_fl.h) * .12f;
+  map = s_fl.map; frame = s_fl.frame;
+  const float pitch = .72f, dist = 560, near = 120, far = 1800;
+  const float tgt[3] = {cx, s_fl.h * FLD_S, (cy + s_fl.h) * FLD_S};
+  const float eye[3] = {tgt[0], tgt[1] + sinf(pitch) * dist, tgt[2] + cosf(pitch) * dist};
+  const Mat proj = {{2 * dist * (7 / 6.0f) * h / 224 / w, 0, 0, 0, 0, 2 * dist / 224, 0, 0,
+                     0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0}};
+  const Mat vp = Mul(proj, Look(eye, tgt));
+
+  const int wrap = s_fl.x + 8 < -8 || s_fl.y + 9 < -8 || s_fl.x + 248 > s_rel.w * 16 + 8 || s_fl.y + 214 > s_rel.h * 16 + 8;
+  glEnable(GL_DEPTH_TEST);
+  glDepthMask(GL_TRUE);
+  glDepthFunc(GL_LEQUAL);
+  glBindFramebuffer(GL_FRAMEBUFFER, s_f0);
+  glViewport(0, 0, w, h);
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glUseProgram(s_fld_prog[F_GROUND]);
+  glUniformMatrix4fv(FU(F_GROUND, "uVP"), 1, GL_FALSE, vp.m);
+  Bind(0, s_fld_page[0]); glUniform1i(FU(F_GROUND, "uTop"), 0);
+  Bind(1, s_fld_page[1]); glUniform1i(FU(F_GROUND, "uLow"), 1);
+  Bind(2, s_fld_dots); glUniform1i(FU(F_GROUND, "uDots"), 2);
+  glUniform2f(FU(F_GROUND, "uOrg"), (float)(s_fl.x - FLD_X), (float)(s_fl.y - FLD_Y));
+  glUniform3f(FU(F_GROUND, "uSize"), s_rel.w * 16.0f, s_rel.h * 16.0f, (float)wrap);
+  glBindVertexArray(s_fld_vao);
+  FieldLand(wrap);
+
+  /* ── people, from the back to the front ── */
+  int order[FLD_WHO], n = 0;
+  for (int i = 0; i < s_fc.bodies; i++) {
+    int k = n++;
+    for (; k > 0 && s_fc.body[order[k - 1]].foot > s_fc.body[i].foot; k--) order[k] = order[k - 1];
+    order[k] = i;
+  }
+  glDisable(GL_DEPTH_TEST);
+  glBindVertexArray(s_vao);
+  glUseProgram(s_fld_prog[F_BODY]);
+  glUniformMatrix4fv(FU(F_BODY, "uVP"), 1, GL_FALSE, vp.m);
+  Bind(0, s_fld_full); glUniform1i(FU(F_BODY, "uT"), 0);
+  const GLint foot_at = FU(F_BODY, "uFoot"), box_at = FU(F_BODY, "uBox"), who_at = FU(F_BODY, "uWho");
+  for (int i = 0; i < n; i++) {
+    const int k = order[i], foot = s_fc.body[k].foot;
+    const float g = FieldHeight(s_fl.x + (s_fc.body[k].x + s_fc.body[k].x1) / 2.0f, s_fl.y + foot - 4.0f);
+    glUniform3f(foot_at, (float)s_fl.x, (g + foot) * FLD_S, (s_fl.y + foot + g) * FLD_S);
+    glUniform4f(box_at, s_fc.body[k].x, s_fc.body[k].y, s_fc.body[k].x1, s_fc.body[k].y1);
+    glUniform1f(who_at, (float)(k + 1));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  }
+
+  /* ── the lens, and the windows with text over it ── */
+  Pass(P_BLOOM, s_fb[0], w / 4, h / 4, s_c0, 0, NULL);
+  glUniform2f(U(P_BLOOM, "uPx"), 4.0f / w, 0);
+  glUniform1f(U(P_BLOOM, "uCut"), .82f);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  Pass(P_BLOOM, s_fb[1], w / 4, h / 4, s_b[0], 0, NULL);
+  glUniform2f(U(P_BLOOM, "uPx"), 0, 4.0f / h);
+  glUniform1f(U(P_BLOOM, "uCut"), 0);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, dw, dh);
+  glUseProgram(s_bat_prog[B_FINAL]);
+  Bind(0, s_c0); glUniform1i(BU(B_FINAL, "uT"), 0);
+  Bind(1, s_b[1]); glUniform1i(BU(B_FINAL, "uB"), 1);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  glUseProgram(s_bat_prog[B_FLAT]);
+  Bind(0, s_fld_ui); glUniform1i(BU(B_FLAT, "uT"), 0);
+  glUniform1f(BU(B_FLAT, "uWide"), -1);
+  const float kx = 256 * (7 / 6.0f) * dh / 224 / dw;
+  static const Mat one = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+  glUniformMatrix4fv(BU(B_FLAT, "uVP"), 1, GL_FALSE, one.m);
+  glUniform4f(BU(B_FLAT, "uBox"), -kx, 1, kx, -1);
+  glUniform4f(BU(B_FLAT, "uUV"), 0, 0, 256, 224);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+#ifndef __SWITCH__
+  FieldShot(dw, dh);
+#endif
+  return 1;
+}

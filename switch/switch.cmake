@@ -1,6 +1,7 @@
 # Nintendo Switch (devkitA64 + libnx) target wiring. Configure through
 # switch/build.sh. The Switch host is the shared desktop host with SDL2 from
-# the devkitPro portlibs, presenting through SDL_Renderer (GLES2 on Mesa).
+# the devkitPro portlibs, presenting through desktop OpenGL (Mesa), with
+# SDL_Renderer (GLES2) as the fallback.
 option(FF6_SWITCH_LAUNCHER "Include the Dear ImGui settings screen" ON)
 option(FF6_SWITCH_LTO "Link-time optimization across the runtime (not the generated banks)" ON)
 
@@ -11,10 +12,6 @@ function(ff6_switch_target target)
     target_link_options(${target} PRIVATE -Wl,--wrap=rename,--wrap=link)
     # newlib has no SSIZE_MAX (recomp-persistence-core/src/atomic_file.c).
     target_compile_definitions(recomp_persistence_core PRIVATE SSIZE_MAX=__PTRDIFF_MAX__)
-    # stb arrives with the desktop OpenGL presenter, which is not built here.
-    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/qol_bezel.c
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/qol_panels.c
-        APPEND PROPERTY INCLUDE_DIRECTORIES ${SNESRECOMP_ROOT}/third_party)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/switch/compat)
     if(FF6_SWITCH_LAUNCHER)
         recomp_target_launcher_ui(${target} CONSOLE snes)

@@ -11,6 +11,9 @@ What this fork adds to
 
 - support for the romhack, including its extra content (`tools/advance`, `recomp/`);
 - the Switch version, in 1080p when docked (`switch/`);
+- optional 2.5D views: the world map in voxels, towns, castles, dungeons and battles with depth,
+  characters still in 2D, and spells with light and particles (`src/voxel_world.c`,
+  `src/field_relief.c`, `src/qol_battle.inc`); each can be turned off for the original picture;
 - support for a translation applied in memory, without changing the ROM (`tools/lang`);
 - an options panel (`-` and `+` together), in English or Portuguese: run, fast-forward,
   encounters, reward multipliers, auto-save, side art and widescreen.

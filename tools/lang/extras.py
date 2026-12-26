@@ -6,9 +6,10 @@ code points at directly must stay at its address and fit in the English length.
 import re, struct
 
 # ── small 8x8 font (menus and battle lists) ─────────────────────────────────
-# These tiles are blank in the ROM. So are EE, FE and FF, but the game draws them
-# as blanks: EE fills the border of the battle windows, FE is a space in names.
-SMALL_ACCENTS = dict(zip("áãçéêóÇíú", [0xD0, 0xD1, 0xEB, 0xEC, 0xED, 0xEF, 0xFB, 0xFC, 0xFD]))
+# These tiles are blank in the ROM. So are EE, EF, FE and FF, but the game draws
+# them as blanks: EE fills the border of the battle windows, FE is a space in names,
+# and spells made of 16x16 tiles (Ultima) clear their layer with the four together.
+SMALL_ACCENTS = dict(zip("áãçéóÇíú", [0xD0, 0xD1, 0xEB, 0xEC, 0xED, 0xFB, 0xFC, 0xFD]))
 SMALL = {c: 0x80 + i for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!?/:")}
 SMALL.update({"'": 0xC3, "-": 0xC4, ".": 0xC5, ",": 0xC6, "…": 0xC7, "+": 0xCA, "(": 0xCB, ")": 0xCC, "%": 0xCD, " ": 0xFF})
 SMALL.update(SMALL_ACCENTS)
@@ -16,9 +17,9 @@ A = [".####.", "##..##", ".#####", "##..##", ".#####"]
 E = [".####.", "##..##", "######", "##....", ".####."]
 C = [".####.", "##..##", "##....", "##..##", ".####."]
 O = [".####.", "##..##", "##..##", "##..##", ".####."]
-ACUTE, TILDE, HAT = "...##.", [".##..#", "#..##."], "..##.."
+ACUTE, TILDE = "...##.", [".##..#", "#..##."]
 SMALL_GLYPHS = {
-    "á": [ACUTE, ""] + A, "ã": TILDE + ["", ".#####", "##..##", "##..##", ".#####"], "é": [ACUTE, ""] + E, "ê": [HAT, ""] + E, "ó": [ACUTE, ""] + O,
+    "á": [ACUTE, ""] + A, "ã": TILDE + ["", ".#####", "##..##", "##..##", ".#####"], "é": [ACUTE, ""] + E, "ó": [ACUTE, ""] + O,
     "í": ["...##.", "", "..##..", "..##..", "..##..", "..##..", "..##.."],
     "ú": [ACUTE, "", "##..##", "##..##", "##..##", "##..##", ".#####"],
     "ç": [""] + C + ["...#..", "..##.."],
@@ -233,7 +234,7 @@ class Extras:
             self.put(0x3B0000 + at, new + b"\0")
 
     def build(self, story):
-        assert not {0xEE, 0xFE, 0xFF} & {*SMALL_ACCENTS.values()}
+        assert not {0xEE, 0xEF, 0xFE, 0xFF} & {*SMALL_ACCENTS.values()}
         for ch, code in SMALL_ACCENTS.items():
             assert not any(self.rom[0x47FC0 + code * 16:0x47FC0 + code * 16 + 16]), ch
             self.put(0x47FC0 + code * 16, small_tile(SMALL_GLYPHS[ch]))

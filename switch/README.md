@@ -1,7 +1,8 @@
 # FFVI SNES Advance on Nintendo Switch
 
 A homebrew NRO for Atmosphère: the shared desktop host with SDL2 (devkitPro
-portlibs), drawing through SDL_Renderer. Private use only: the NRO contains
+portlibs), drawing through OpenGL (`Renderer = sdl` in `config.ini` selects
+SDL_Renderer instead, without the 3D views). Private use only: the NRO contains
 code converted from the game, and the framework and the MegaManX-NX pieces are
 under PolyForm Noncommercial 1.0.0.
 
@@ -37,10 +38,36 @@ repository, bring your own: `edgar celes cyan shadow relm terra`),
 a `[perf]` line every 600 frames: fps, `dropped` (screen refreshes without a new
 frame) and milliseconds per stage.
 
+## 3D views
+
+The options panel has `3D WORLD MAP`, `3D TOWNS` (towns, castles and dungeons)
+and `3D BATTLES`, all on at first; off gives the original picture. `ENHANCED SPELLS`
+adds light, a halo and particles to the spells in 3D battles (`src/qol_battle_spell.inc`). The map's model takes a few seconds to build in the background;
+the original map shows until then. The resolution follows the GPU's load. A
+`[voxel]` line in the log every 600 drawn frames gives the resolution, GPU and
+CPU time; another tells each change of resolution.
+
+Towns and dungeons have no model: the height of every tile is worked out when a
+map loads (`src/field_relief.c`) from where one can walk and what is drawn, and
+the game's own picture is laid over it. Caves and mountains
+(`src/field_rock.inc`) have level floors and one unbroken surface of rock around
+them, with stairs from floor to floor. In factories and towers everything stands
+on one level. Doors and cave mouths go into the wall (`src/field_mouth.inc`).
+`src/qol_field_fixes.inc` corrects single
+maps, or leaves them as they were. They are off while `WIDESCREEN` is on.
+
 ## Performance
 
-- The CPU runs in the system's fast-load mode (1785 MHz) while the game is
-  open. A file named `stock-clock.txt` beside the NRO keeps the stock clock.
+- In 2D the CPU runs in the system's fast-load mode (1785 MHz), which holds the
+  GPU at 76 MHz. The 3D map uses the normal mode instead and, handheld, asks for
+  the system's 460 MHz GPU clock. 3D battles keep the fast CPU and have the GPU
+  set to 460 MHz (768 docked) as well; if the system does not let it stay, they
+  keep the fast CPU alone. Towns and dungeons do the same, but fall back to the
+  3D map's mode. A file named `stock-clock.txt` beside the NRO leaves
+  the clocks alone.
+- While a view is in 3D the game's own picture is mostly left unpainted: all of it
+  on the world map, and in towns and dungeons the lines without people or text,
+  where the map in memory gives the very same colours (`FieldWants`).
 - Lines are drawn by three cores (`ppu_rasterSetWorkers`). Widescreen draws on
   one core, so it is slower.
 - The runtime is built with -O3 and link-time optimization.

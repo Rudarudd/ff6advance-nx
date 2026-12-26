@@ -1,8 +1,8 @@
 #ifndef QOL_PANELS_H
 #define QOL_PANELS_H
 /*
- * Final Fantasy VI — art beside the 4:3 picture, for the SDL presenter (the
- * only one on the Switch; qol_bezel.c serves the desktop OpenGL one).
+ * Final Fantasy VI — art beside the 4:3 picture, for both presenters on the
+ * Switch (on a desktop, qol_bezel.c serves the OpenGL one).
  *
  * qol.ini [QoL]:
  *   Panels = edgar-celes      ; <left>-<right>, or off
@@ -17,4 +17,5 @@ void QolPanelsStep(int direction);
 const char *QolPanelsLabel(const char *and_word);
 /* SnesDesktopHostGame.sdl_draw_borders. */
 void QolPanelsDraw(void *renderer, int pic_x, int pic_w, int out_w, int out_h);
+void QolPanelsUseOpenGL(void);       /* draw them in that presenter too */
 #endif

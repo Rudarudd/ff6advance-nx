@@ -14,6 +14,7 @@
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
 #include "stb/stb_image.h"
+#include "gl_core_3_1.h"
 
 static const char *const kPairs[] = {
   "edgar-celes", "cyan-shadow", "relm-terra", "off",
@@ -26,6 +27,8 @@ static int s_was_held;
 /* Textures live and die with their renderer. */
 static SDL_Renderer *s_owner;
 static SDL_Texture *s_tex[2];
+static GLuint s_gl[2];                          /* the OpenGL presenter's */
+static int s_use_gl;
 static int s_w[2], s_h[2];
 static int s_loaded;
 
@@ -34,6 +37,8 @@ static void FreeTextures(void)
   for (int i = 0; i < 2; i++) {
     if (s_tex[i]) SDL_DestroyTexture(s_tex[i]);
     s_tex[i] = NULL;
+    if (s_gl[i]) glDeleteTextures(1, &s_gl[i]);
+    s_gl[i] = 0;
   }
   s_loaded = 0;
 }
@@ -58,6 +63,20 @@ static void LoadSide(int side, const char *name)
     fprintf(stderr, "[qol] panels: cannot load %s (%s)\n", path, stbi_failure_reason());
     return;
   }
+  s_w[side] = w;
+  s_h[side] = h;
+  if (s_use_gl) {
+    glGenTextures(1, &s_gl[side]);
+    glBindTexture(GL_TEXTURE_2D, s_gl[side]);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    stbi_image_free(px);
+    return;
+  }
   SDL_Texture *t = SDL_CreateTexture(s_owner, SDL_PIXELFORMAT_ABGR8888,
                                      SDL_TEXTUREACCESS_STATIC, w, h);
   if (t) {
@@ -69,8 +88,6 @@ static void LoadSide(int side, const char *name)
   }
   stbi_image_free(px);
   s_tex[side] = t;
-  s_w[side] = w;
-  s_h[side] = h;
 }
 
 static void LoadPair(void)
@@ -121,6 +138,12 @@ void QolPanelsBeforeFrame(void)
   s_was_held = held;
 }
 
+/* A sliver of art beside a wide picture is noise. */
+static int Fits(int pic_x, int pic_w, int out_w, int out_h)
+{
+  return out_h > 0 && pic_x * 12 >= out_w && (out_w - pic_x - pic_w) * 12 >= out_w;
+}
+
 /* Fill `band` with the art: whole height, centred, sides cropped to fit. */
 static void DrawSide(int side, SDL_Rect band)
 {
@@ -146,9 +169,27 @@ void QolPanelsDraw(void *renderer, int pic_x, int pic_w, int out_w, int out_h)
   }
   if (!renderer) return;
   const int right = out_w - pic_x - pic_w;
-  /* A sliver of art beside a wide picture is noise. */
-  if (out_h <= 0 || pic_x * 12 < out_w || right * 12 < out_w) return;
+  if (!Fits(pic_x, pic_w, out_w, out_h)) return;
   if (!s_loaded) LoadPair();
   DrawSide(0, (SDL_Rect){0, 0, pic_x, out_h});
   DrawSide(1, (SDL_Rect){pic_x + pic_w, 0, right, out_h});
 }
+
+/* The same for the OpenGL presenter. */
+extern void (*SnesOpenGLBorders)(int, int, int, int);
+void snesrecomp_opengl_draw_picture(unsigned int tex, int x, int y, int w, int h,
+                                    int band_x, int band_y, int band_w, int band_h);
+static void DrawGl(int pic_x, int pic_w, int out_w, int out_h)
+{
+  if (!Fits(pic_x, pic_w, out_w, out_h)) return;
+  s_use_gl = 1;
+  if (!s_loaded) LoadPair();
+  for (int i = 0; i < 2; i++) {
+    if (!s_gl[i]) continue;
+    const int x = i ? pic_x + pic_w : 0, band = i ? out_w - x : pic_x;
+    int w = band, h = (int)((long long)s_h[i] * band / s_w[i]);
+    if (h < out_h) { h = out_h; w = (int)((long long)s_w[i] * out_h / s_h[i]); }
+    snesrecomp_opengl_draw_picture(s_gl[i], x + (band - w) / 2, (out_h - h) / 2, w, h, x, 0, band, out_h);
+  }
+}
+void QolPanelsUseOpenGL(void) { SnesOpenGLBorders = DrawGl; }

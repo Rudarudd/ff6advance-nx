@@ -37,6 +37,7 @@
 #include "qol_menu.h"
 #include "qol_play.h"
 #include "qol_lang.h"
+#include "qol_voxel.h"
 #include "snesrecomp_rom_identity.h"  /* generated from rom_identity.txt */
 #ifdef __SWITCH__
 #include "ff6_switch_config.h"        /* generated from switch/config.ini */
@@ -69,8 +70,14 @@ static void AfterConfig(void)
     QolWidescreenAfterConfig();
     QolBezelAfterConfig();
     QolPanelsAfterConfig();
+#ifdef __SWITCH__
+    QolPanelsUseOpenGL();
+#else
+    if (getenv("FF6_PANELS_GL")) QolPanelsUseOpenGL();
+#endif
     QolPlayAfterConfig();
     QolLangAfterConfig();
+    QolVoxelAfterConfig();
 }
 
 static void BeforeFrame(void)
@@ -84,8 +91,8 @@ static void BeforeFrame(void)
 
 static void AfterFrame(const SnesDesktopHostFrameStats *stats)
 {
-    (void)stats;
     QolPlayAfterFrame();
+    QolVoxelAfterFrame(stats ? stats->guest_seconds : 0);
 }
 
 static const SnesDesktopHostGame kGameHost = {
@@ -114,7 +121,7 @@ static const SnesDesktopHostGame kGameHost = {
      * them black. Returns 0 (host copies the field as before) when the
      * frame is 256 wide, so 4:3 never enters this code. */
     .draw_frame          = QolBezelDrawFrame,
-    /* Art beside the 4:3 picture, SDL presenter (the Switch's). */
+    /* Art beside the 4:3 picture, SDL presenter (OpenGL: see AfterConfig). */
     .sdl_draw_borders    = QolPanelsDraw,
     .native_widescreen   = 1,
     /* Shader presets: the launcher lists everything under

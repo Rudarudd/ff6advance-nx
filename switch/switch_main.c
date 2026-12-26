@@ -146,6 +146,77 @@ static void LogTail(char *out, size_t cap, int lines) {
   out[o] = '\0';
 }
 
+/* Where the console's speed goes:
+ *   0, the CPU: the original 2D game needs more than the stock 1020 MHz in busy
+ *      scenes. That is the system's own "fast load" mode (1785 MHz), and it
+ *      holds the GPU at its minimum (76 MHz);
+ *   1, the GPU: the normal mode, handheld with the faster of the GPU clocks the
+ *      system offers to games (460 MHz; docked it has 768 already);
+ *   2, both: "fast load", and the GPU's clock set back to that of 1. No mode of
+ *      the system pairs these two, each of which it uses by itself, so the clock
+ *      is set directly and looked after: the system may take it back.
+ * No clock goes above what the system itself uses. A file named stock-clock.txt
+ * beside the NRO leaves all of this alone. Returns 0 if the mode is not to be had. */
+static int s_power_on, s_power = -1;
+static u32 s_power_config, s_power_had;
+static int GpuClock(u32 hz) {   /* 1: it runs at that already; 0: it was asked to; -1: refused */
+  ClkrstSession c;
+  u32 now = 0;
+  int out = -1;
+  if (R_FAILED(clkrstInitialize())) return -1;
+  if (R_SUCCEEDED(clkrstOpenSession(&c, PcvModuleId_GPU, 3))) {
+    if (R_SUCCEEDED(clkrstGetClockRate(&c, &now)) && now / 1000000 == hz / 1000000) out = 1;
+    else if (R_SUCCEEDED(clkrstSetClockRate(&c, hz))) out = 0;
+    clkrstCloseSession(&c);
+  }
+  clkrstExit();
+  return out;
+}
+int Ff6SwitchPower(int mode, unsigned config) {
+  static int calls, lost, refused;
+  if (!s_power_on) return 1;
+  if (mode == 2) {
+    if (refused) return 0;
+    if (s_power == 2 && ++calls % 60 != 5) return 1;
+    if (s_power != 2) calls = lost = 0;
+  } else if (s_power == mode && (!mode || s_power_config == config)) return 1;
+  const int was = s_power;
+  s_power = mode;
+  Result boost = 0, conf = 0;
+  if (was < 0 || (was == 1) != (mode == 1))
+    boost = appletSetCpuBoostMode(mode == 1 ? ApmCpuBoostMode_Normal : ApmCpuBoostMode_FastLoad);
+  if (mode == 1 && R_SUCCEEDED(conf = apmInitialize())) {
+    if (!s_power_had) apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &s_power_had);
+    conf = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, config);
+    s_power_config = config;
+    apmExit();
+  }
+  if (mode == 0 && was == 2) GpuClock(76800000);
+  if (mode == 2) {
+    const int got = GpuClock(appletGetOperationMode() == AppletOperationMode_Console ? 768000000 : 460800000);
+    lost = got == 1 ? 0 : lost + 1;
+    if (got < 0 || lost > 5) {
+      refused = 1;
+      fprintf(stderr, "[switch] the GPU clock does not hold with the fast CPU (%d)\n", got);
+      return 0;
+    }
+    if (was == 2) return 1;
+  }
+  static const char *const kMode[] = {"CPU", "GPU", "CPU and GPU"};
+  fprintf(stderr, "[switch] speed for the %s: mode=%x config %08x=%x\n",
+          kMode[mode], boost, mode == 1 ? config : 0, conf);
+  return 1;
+}
+static void PowerEnd(void) {
+  if (!s_power_on) return;
+  if (s_power == 2) GpuClock(76800000);
+  if (s_power_had && R_SUCCEEDED(apmInitialize())) {
+    apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, s_power_had);
+    apmExit();
+  }
+  appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+}
+
 int main(int argc, char **argv) {
   /* Keep the main thread (guest CPU, PPU, presentation) on core 0, so the
    * scheduler does not move it between cores in the middle of a frame. */
@@ -200,16 +271,12 @@ int main(int argc, char **argv) {
     host_argv[host_argc++] = s_rom_path;
   }
   host_argv[host_argc] = NULL;
-  /* The game needs more than the stock 1020 MHz in busy scenes. This is the
-   * system's own "fast load" mode (1785 MHz CPU, minimum GPU clock), not an
-   * overclock. A file named stock-clock.txt beside the NRO turns it off. */
   struct stat stock;
-  int boost = stat("stock-clock.txt", &stock) != 0 &&
-              R_SUCCEEDED(appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad));
-  fprintf(stderr, "[switch] cpu boost=%d\n", boost);
+  s_power_on = stat("stock-clock.txt", &stock) != 0;
+  Ff6SwitchPower(0, 0);
 
   int rc = ff6_desktop_main(host_argc, host_argv);
-  if (boost) appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+  PowerEnd();
   /* The NRO must not return to the loader with a thread still alive. */
   ppu_rasterSetWorkers(0);
 
