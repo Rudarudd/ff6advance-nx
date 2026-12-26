@@ -65,6 +65,15 @@ converted from the game, so everyone builds their own.
 The result is in `dist/SD_CARD`. Controls, files and details:
 [switch/README.md](switch/README.md).
 
+On macOS, after the first two commands (SDL3 is needed):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+```
+
+To continue the work, start with [docs/HANDOVER.md](docs/HANDOVER.md): decisions, where things
+are, how to test, and what took work to find.
+
 ## Credits and license
 
 Based on [FinalFantasyViSNESRecomp](https://github.com/tamcdonald42/FinalFantasyViSNESRecomp),
