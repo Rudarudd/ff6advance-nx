@@ -182,6 +182,11 @@ endif()
 set_property(SOURCE ${SNESRECOMP_ROOT}/runner/src/snes/interp_bridge.c
     APPEND PROPERTY COMPILE_DEFINITIONS SNESRECOMP_UNPACED_IRQ_DEADLINE=1)
 
+# Leave headroom for the generated dispatch and renderer on the main thread.
+if(WIN32 AND MINGW)
+    target_link_options(FinalFantasyViSNESRecomp PRIVATE "-Wl,--stack,16777216")
+endif()
+
 # Netplay is not built into this target.
 # No multitap: two seats, one controller per port.
 
