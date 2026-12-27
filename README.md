@@ -1,3 +1,9 @@
+## Windows x64 preview
+
+[Start here for Windows](windows/README.md). Use a Git checkout and run **Start-Windows.cmd** with your own **SNES Advance v1.8 Regular** file. The first run builds locally. This branch is experimental and needs Windows testing.
+
+The Switch and macOS instructions below describe the upstream port.
+
 # FFVI SNES Advance: native port for Nintendo Switch
 
 A native port, by static recompilation, of the romhack **Final Fantasy VI SNES Advance
