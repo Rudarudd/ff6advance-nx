@@ -40,6 +40,15 @@ void QolBattle3dSet(int on) { s_bat_on = !!on; QolIniSet("Battle3D", s_bat_on ? 
 #include "snes_savestate_menu.h"
 #include "snes_rewind.h"
 
+#ifdef _WIN32
+/* Legacy Win32 memory-model macros conflict with C and GLSL identifiers. */
+#undef near
+#undef far
+#undef small
+#endif
+static int s_steady_camera;
+static int s_depth_of_field = 1;
+
 extern int (*SnesOpenGLScene)(int drawable_w, int drawable_h);
 extern int SnesOpenGLSceneLate, SnesOpenGLSceneShown;
 
@@ -665,7 +674,7 @@ static void ReadFrame(void)
   s_v.z = (float)(R16(W_Y) & 0xFFF) + 8;
   s_v.yaw = s_v.walking ? 0 : (R16(W_ANGLE + 1) + r[W_ANGLE] / 256.0f) * 3.14159265f / 180;
   s_v.alt = s_v.walking ? 0 : R16(W_ALT) / 256.0f;
-  s_v.zoom = s_v.walking ? R16(W_ZOOM) / (float)0x9000 : 1;
+  s_v.zoom = s_v.walking && !s_steady_camera ? R16(W_ZOOM) / (float)0x9000 : 1;
   s_v.lit = PPU_forcedBlank(g_ppu) ? 0 : PPU_brightness(g_ppu) / 15.0f;
   s_v.ship = s_v.walking && (r[W_FLAGS] & 2) && r[W_KIND] == 3;
   s_v.sx = r[W_AIRSHIP] * 16 + 8.0f;
@@ -1072,14 +1081,14 @@ static int Scene(int dw, int dh)
   glDisable(GL_DEPTH_TEST);
   if (s_light) {
     Pass(P_SOFT, 0, dw, dh, s_c0, 0, NULL);
-    const float r = (2.2f - ahead) * h / 720;
+    const float r = s_depth_of_field ? (2.2f - ahead) * h / 720 : 0;
     glUniform2f(U(P_SOFT, "uPx"), r / w, r / h);
     glUniform1f(U(P_SOFT, "uLit"), s_v.lit);
     glDrawArrays(GL_TRIANGLES, 0, 3);
   } else {
   Pass(P_DOF, s_f1, w, h, s_c0, s_d0, "uD");
   glUniform2f(U(P_DOF, "uPx"), h / 900.0f / w, 1 / 900.0f);
-  glUniform4f(U(P_DOF, "uL"), near, far, dist, 3.4f - 1.9f * ahead);
+  glUniform4f(U(P_DOF, "uL"), near, far, dist, s_depth_of_field ? 3.4f - 1.9f * ahead : 0);
   glDrawArrays(GL_TRIANGLES, 0, 3);
   Pass(P_BLOOM, s_fb[0], w / 4, h / 4, s_c1, 0, NULL);
   glUniform2f(U(P_BLOOM, "uPx"), 4.0f / w, 0);
@@ -1112,6 +1121,8 @@ static int IsOff(const char *v) { return v[0] == '0' || v[0] == 'n' || v[0] == '
 void QolVoxelAfterConfig(void)
 {
   char v[32];
+  if (QolIniGet("SteadyCamera", v, sizeof v)) s_steady_camera = !IsOff(v);
+  if (QolIniGet("DepthOfField", v, sizeof v)) s_depth_of_field = !IsOff(v);
   if (QolIniGet("Voxel", v, sizeof v)) s_on = !IsOff(v);
   if (QolIniGet("Battle3D", v, sizeof v)) s_bat_on = !IsOff(v);
   if (QolIniGet("Field3D", v, sizeof v)) s_fld_on = !IsOff(v);
