@@ -1,0 +1,34 @@
+name: Windows desktop host
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows]
+    paths:
+      - 'src/**'
+      - 'windows/**'
+      - 'switch/patches/**'
+      - 'CMakeLists.txt'
+      - 'Start-Windows.cmd'
+      - '.github/workflows/windows-host.yml'
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run offline tests
+        run: python windows/test_build.py
+      - name: Compile the Windows host without game data
+        shell: cmd
+        run: call Start-Windows.cmd --host-only
+      - name: Check that Windows can load the executable
+        shell: pwsh
+        run: |
+          $app = Resolve-Path 'build-windows-host/FinalFantasyViSNESRecomp.exe'
+          $proc = Start-Process $app -ArgumentList '--help' -WorkingDirectory (Split-Path $app) -PassThru
+          if (!$proc.WaitForExit(20000)) { $proc.Kill(); throw 'Help command timed out' }
+          if ($proc.ExitCode -ne 0) { throw "Host exit code $($proc.ExitCode)" }
