@@ -74,7 +74,13 @@ static const char kDefaultText[] =
     "GilRate         = 1\n"
     "AutoSave        = on\n"
     "# Game text: pt-BR (lang/ptbr.bin) or en.\n"
+#if defined(_WIN32)
+    "Language        = en\n"
+    "SteadyCamera    = on\n"
+    "DepthOfField    = off\n";
+#else
     "Language        = pt-BR\n";
+#endif
 
 /* File-scope scratch: the file is a few hundred bytes, and an edit path with
  * no allocation cannot fail on the one run where memory is short. */
@@ -140,7 +146,7 @@ static char *Trim(char *s)
   return s;
 }
 
-/* "key = value" -> 1 with *key/*val set, 0 for blanks, comments, sections. */
+/* "key = value" -> 1 with both outputs set, 0 for blanks, comments, sections. */
 static int SplitKey(char *line, char **key, char **val)
 {
   char *s = Trim(line);
