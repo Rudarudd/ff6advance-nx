@@ -17,7 +17,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: Run offline tests
@@ -32,3 +32,34 @@ jobs:
           $proc = Start-Process $app -ArgumentList '--help' -WorkingDirectory (Split-Path $app) -PassThru
           if (!$proc.WaitForExit(20000)) { $proc.Kill(); throw 'Help command timed out' }
           if ($proc.ExitCode -ne 0) { throw "Host exit code $($proc.ExitCode)" }
+      - name: Build the Windows analyzer and check generation on synthetic input
+        shell: pwsh
+        run: |
+          $env:FF6_PACK = Join-Path $env:LOCALAPPDATA "FF6AdvanceBuild\tools-1.0.14"
+          $python = Join-Path $env:FF6_PACK "python\python.exe"
+          @'
+          import os, sys
+          from pathlib import Path
+          from windows import build
+          pack = Path(os.environ["FF6_PACK"])
+          build.prepare_tools(pack)
+          build.ensure_rust(build.ROOT, pack.parent)
+          for tool in ["build_native_analyzer.py", "smoke_sdk_generate.py"]:
+              build.run(sys.executable, build.ROOT / "snesrecomp/tools" / tool, cwd=build.ROOT)
+          # Link a non-setup executable against the framework's tiny synthetic
+          # program in this disposable checkout. No player or ROM is uploaded.
+          import runpy, hashlib, tempfile
+          sdk = build.ROOT / "snesrecomp"
+          fixture = runpy.run_path(str(sdk / "tools/smoke_sdk_generate.py"))["write_fixture_rom"]
+          with tempfile.TemporaryDirectory() as td:
+              cfg = Path(td)
+              image = cfg / "fixture.sfc"
+              digest = hashlib.sha256(fixture(image)).hexdigest()
+              (cfg / "bank00.cfg").write_text("bank = 0\nauto_vectors\n", encoding="utf-8")
+              build.run(sys.executable, sdk / "snesrecomp_cli.py", "generate",
+                        "--project-root", build.ROOT, "--cfg-dir", cfg, "--rom", image,
+                        "--out-dir", build.ROOT / "src/gen", "--funcs-h", build.ROOT / "recomp/funcs.h",
+                        "--no-host-root-scan", "--expected-sha256", digest, cwd=build.ROOT)
+              app = build.build(build.ROOT, False)
+              build.run(app, "--help", cwd=app.parent)
+          '@ | & $python -u -X utf8 -
