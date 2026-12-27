@@ -1,6 +1,6 @@
 # Windows x64 • SNES Advance
 
-This branch adds a local build for Windows 10/11 x64. Windows compilation and a full playthrough still need verification. It uses the existing OpenGL renderer. Keep widescreen off for 3D towns.
+This branch adds a local build for Windows 10/11 x64. The desktop host compiled and started on Windows Server 2022. Game testing is still pending. It uses the existing OpenGL renderer. Keep widescreen off for 3D towns.
 
 ## First run
 
@@ -9,7 +9,14 @@ This branch adds a local build for Windows 10/11 x64. Windows compilation and a 
 3. Select your own **FFVI SNES Advance v1.8 Regular** `.sfc` or `.smc` file. The unheadered size is 4,194,304 bytes and the expected CRC32 is `5F2A451D`. The full SHA-256 in `rom_identity.txt` is checked before generating code. A 512-byte copier header is accepted. Other releases and additional translation patches will fail this check.
 4. Wait for the build to finish. Run the same starter next time. It reuses the player and the remembered ROM path. Drag a different verified file onto the starter to change the path.
 
-Use `Start-Windows.cmd --checkout-only` to prepare the sources without selecting a ROM. The extracted GitHub ZIP creates its own Git checkout on branch `windows` inside `windows-local`. A Git clone uses its working tree directly. The player, saves and settings live in `build-windows` in that tree. Back up `build-windows\saves` before moving the build or replacing a folder. Keep the original ROM file in place. The build never sends your ROM, generated files or saves to GitHub.
+Use `Start-Windows.cmd --checkout-only` to prepare the sources without selecting a ROM. The ZIP starter creates a `windows-local` checkout directly in its final location and prints the path. A Git clone uses its working tree directly.
+
+- In a regular local folder, look for `windows-local` beside the starter.
+- If you launch from a OneDrive Desktop or folder, new builds go under `%LOCALAPPDATA%\FF6AdvanceBuild\windows-local`. A pre-existing `windows-local` beside the starter takes priority so you keep your saves.
+- If the old starter stopped with `[WinError 5]` moving `checkout-...\source`, download the current ZIP and extract it into a fresh folder. Run the new starter normally. It reuses the downloaded tools. Leave older folders intact until you confirm your saves.
+- If a fetch is interrupted in the new starter, run it again from the same folder.
+
+The player, saves and settings live in `build-windows` in that tree. Back up `build-windows\saves` before moving the build or replacing a folder. Keep the original ROM file in place. The build never sends your ROM, generated files or saves to GitHub.
 
 ## Picture and camera
 
