@@ -1,5 +1,6 @@
 """Tests use fake bytes and disposable source trees. No game data is required."""
 import hashlib
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -115,6 +116,64 @@ class TestWindowsBuild(unittest.TestCase):
         driver.dependencies(self.root)
         for name in ["snesrecomp", "recomp-ui"]:
             self.assertEqual((self.root/name/"test").read_text(), "after\n")
+
+    def test_zip_on_onedrive_without_directory_renames(self):
+        # Model a ZIP opened on a synced Desktop. A local fake remote keeps
+        # the test offline and exercises the actual Git checkout operations.
+        source = self.root / "fake remote"
+        (source / "windows").mkdir(parents=True)
+        script = Path(driver.__file__).read_bytes()
+        (source / "windows/build.py").write_bytes(script)
+        driver.git(source, "init", "-q", "-b", "windows")
+        driver.git(source, "add", ".")
+        driver.git(source, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                   "-c", "commit.gpgsign=false", "commit", "-qm", "Test ZIP")
+        desktop = self.root / "OneDrive/Desktop/ff6advance-nx-windows"
+        desktop.mkdir(parents=True)
+        cache = self.root / "Application Data"
+        expected = cache / "FF6AdvanceBuild/windows-local"
+        with (patch.object(driver, "ROOT", desktop),
+              patch.object(driver, "LOG", desktop / "windows-build.log"),
+              patch.object(driver, "FORK", source.as_uri()),
+              patch.dict(os.environ, {"LOCALAPPDATA": str(cache)}),
+              patch.object(Path, "rename", side_effect=PermissionError("WinError 5"))):
+            self.assertEqual(driver.checkout_folder(), expected)
+            original = driver.git
+            def fail_fetch(folder, *args, **kwargs):
+                if args[0] == "fetch":
+                    raise RuntimeError("offline")
+                return original(folder, *args, **kwargs)
+            with patch.object(driver, "git", side_effect=fail_fetch):
+                with self.assertRaisesRegex(RuntimeError, "offline"):
+                    driver.checkout()
+            self.assertTrue((expected / ".ff6-setup-pending").is_file())
+            self.assertEqual(driver.checkout(), expected)
+            self.assertFalse((expected / ".ff6-setup-pending").exists())
+            self.assertEqual((expected / "windows/build.py").read_bytes(), script)
+            self.assertFalse((desktop / "windows-local").exists())
+            save = expected / "build-windows/saves/save.srm"
+            save.parent.mkdir(parents=True)
+            save.write_bytes(self.data)
+            with patch.object(driver, "git", side_effect=AssertionError("unexpected network")):
+                self.assertEqual(driver.checkout(), expected)
+            self.assertEqual(save.read_bytes(), self.data)
+
+    def test_protect_existing_folders(self):
+        desktop = self.root / "OneDrive - Test/Desktop"
+        old = desktop / "windows-local"
+        old.mkdir(parents=True)
+        user_file = old / "notes.txt"
+        user_file.write_text("keep")
+        with (patch.object(driver, "ROOT", desktop),
+              patch.object(driver, "LOG", desktop / "windows-build.log"),
+              patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "Local")})):
+            with self.assertRaisesRegex(RuntimeError, "already in use"):
+                driver.checkout()
+            self.assertEqual(user_file.read_text(), "keep")
+            (old / ".git").mkdir()
+            (old / "windows").mkdir()
+            (old / "windows/build.py").touch()
+            self.assertEqual(driver.checkout(), old)
 
 
 if __name__ == "__main__":
