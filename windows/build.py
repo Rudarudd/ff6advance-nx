@@ -83,30 +83,51 @@ def git(repo, *args, quiet=False):
                *args, cwd=repo, quiet=quiet)
 
 
+def checkout_folder():
+    local = ROOT / "windows-local"
+    # Always honor an existing installation, including its saves.
+    if local.exists() or not os.environ.get("LOCALAPPDATA"):
+        return local
+    synced = any(p.casefold() == "onedrive" or p.casefold().startswith("onedrive - ")
+                 for p in ROOT.parts)
+    for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        if os.environ.get(key) and ROOT.is_relative_to(Path(os.environ[key])):
+            synced = True
+    if synced:
+        return Path(os.environ["LOCALAPPDATA"]) / "FF6AdvanceBuild" / "windows-local"
+    return local
+
+
 def checkout():
-    # A ZIP starter can make a clean branch at the exact upstream commit.
-    # A real checkout uses its own working tree and never resets local changes.
+    # Never reset a real working tree or move a directory just opened by Git.
     if (ROOT / ".git").exists() and (ROOT / "CMakeLists.txt").is_file():
         return ROOT
-    root = ROOT / "windows-local"
-    if (root / ".git").exists():
-        if not (root / "windows/build.py").is_file():
-            raise RuntimeError("Incomplete windows-local checkout. Extract the starter into a new folder.")
-        return root
-    if root.exists():
-        raise RuntimeError("windows-local is already in use. Choose an empty folder.")
-    with tempfile.TemporaryDirectory(dir=ROOT, prefix="checkout-") as temp:
-        new = Path(temp) / "source"
-        new.mkdir()
-        git(new, "init", "-q", "-b", "main")
-        git(new, "remote", "add", "origin", FORK)
-        git(new, "fetch", "--depth=1", "--no-tags", "origin", "refs/heads/windows")
-        git(new, "checkout", "--detach", "FETCH_HEAD")
-        git(new, "checkout", "-b", "windows")
-        # Do not mix two versions of the setup program if the branch advanced.
-        if (new / "windows/build.py").read_bytes() != Path(__file__).read_bytes():
-            raise RuntimeError("The Windows setup changed. Download a fresh windows branch ZIP.")
-        new.rename(root)
+    root = checkout_folder()
+    note("Windows build folder: " + str(root))
+    marker = root / ".ff6-setup-pending"
+    if not root.exists():
+        root.mkdir(parents=True)
+        marker.write_text(FORK, encoding="utf-8")
+    elif not marker.is_file():
+        if (root / ".git").exists() and (root / "windows/build.py").is_file():
+            return root
+        raise RuntimeError(f"Folder already in use: {root}. Extract into a fresh local folder.")
+    elif marker.read_text(encoding="utf-8") != FORK:
+        raise RuntimeError(f"Another installation is using {root}.")
+
+    # A failed fetch can resume in place. Never delete or force-checkout files.
+    if not (root / ".git/HEAD").exists():
+        git(root, "init", "-q", "-b", "main")
+    if "origin" not in git(root, "remote", quiet=True).splitlines():
+        git(root, "remote", "add", "origin", FORK)
+    elif git(root, "remote", "get-url", "origin", quiet=True) != FORK:
+        raise RuntimeError(f"Unexpected Git origin in {root}. Use a fresh local folder.")
+    if not git(root, "branch", "--list", "windows", quiet=True):
+        git(root, "fetch", "--depth=1", "--no-tags", "origin", "refs/heads/windows")
+        git(root, "checkout", "-b", "windows", "FETCH_HEAD")
+    if (root / "windows/build.py").read_bytes() != Path(__file__).read_bytes():
+        raise RuntimeError("Windows setup changed. Extract a fresh Windows ZIP into a new local folder.")
+    marker.unlink()
     return root
 
 
@@ -124,7 +145,8 @@ def dependencies(root):
 def ensure_rust(root, cache):
     # Use the framework's pinned compiler. Keep rustup and Cargo state private.
     ver = tomllib.loads((root / "snesrecomp/recompiler-rs/rust-toolchain.toml").read_text())["toolchain"]["channel"]
-    channel = ver + "-x86_64-pc-windows-gnu"
+    # Match the portable LLVM-MinGW pack. The GNU target needs libgcc.
+    channel = ver + "-x86_64-pc-windows-gnullvm"
     rustup = cache / "rustup.exe"
     os.environ["RUSTUP_HOME"] = str(cache / "rustup")
     os.environ["CARGO_HOME"] = str(cache / "cargo")
@@ -141,7 +163,7 @@ def ensure_rust(root, cache):
             download(url, rustup, expected)
         run(rustup, "toolchain", "install", channel, "--profile", "minimal", "--no-self-update", cwd=root)
     os.environ["PATH"] = str(binary_dir) + os.pathsep + os.environ["PATH"]
-    os.environ["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"] = os.environ["CC"]
+    os.environ["CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER"] = os.environ["CC"]
     run(binary_dir / "cargo.exe", "--version", cwd=root)
 
 
