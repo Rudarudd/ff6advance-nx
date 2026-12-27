@@ -998,14 +998,14 @@ static int BattleScene(int dw, int dh, int w, int h)
   /* With no floor the enemy may be part of the painting (the last battle):
    * then they share its plane, and the view hardly leaves the painter's. */
   const int flat = !s_bat.horizon;
-  const float yaw = flat ? .025f * sinf(t * .37f) - .12f * ease : -.045f + .06f * sinf(t * .37f) - .32f * ease;
-  const float eye_h = flat ? BAT_EYE : BAT_EYE * (.80f + .035f * sinf(t * .23f + 1) + .25f * ease);
-  const float dist = BAT_DIST * (flat ? 1 : .985f + .12f * ease);
+  const float yaw = s_steady_camera ? 0 : flat ? .025f * sinf(t * .37f) - .12f * ease : -.045f + .06f * sinf(t * .37f) - .32f * ease;
+  const float eye_h = (flat || s_steady_camera) ? BAT_EYE : BAT_EYE * (.80f + .035f * sinf(t * .23f + 1) + .25f * ease);
+  const float dist = BAT_DIST * ((flat || s_steady_camera) ? 1 : .985f + .12f * ease);
   const float van = BAT_ROW - BAT_DIST * eye_h / dist, near = 60, far = 2600;
   const Mat proj = {{2 * BAT_DIST * (7 / 6.0f) * h / 224 / w, 0, 0, 0, 0, 2 * BAT_DIST / 224, 0, 0,
                      0, -(1 - 2 * van / 224), (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0}};
   const float c = cosf(yaw), s = sinf(yaw);
-  const Mat view = {{c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, s_sp.on ? s_sp.dx : 0, (s_sp.on ? s_sp.dy : 0) - eye_h, -dist, 1}};
+  const Mat view = {{c, 0, s, 0, 0, 1, 0, 0, -s, 0, c, 0, s_sp.on && !s_steady_camera ? s_sp.dx : 0, (s_sp.on && !s_steady_camera ? s_sp.dy : 0) - eye_h, -dist, 1}};
   const Mat vp = Mul(proj, view);
   const float right[3] = {c, 0, -s}, across[3] = {1, 0, 0};
   const float wall = BatDepth(74);
@@ -1118,7 +1118,7 @@ static int BattleScene(int dw, int dh, int w, int h)
   if (!s_light) {
   Pass(P_DOF, s_f1, w, h, s_c0, s_d0, "uD");
   glUniform2f(U(P_DOF, "uPx"), h / 900.0f / w, 1 / 900.0f);
-  glUniform4f(U(P_DOF, "uL"), near, far, dist, flat ? .4f : 1.05f);
+  glUniform4f(U(P_DOF, "uL"), near, far, dist, s_depth_of_field ? (flat ? .4f : 1.05f) : 0);
   glDrawArrays(GL_TRIANGLES, 0, 3);
   }
   glEnable(GL_BLEND);
