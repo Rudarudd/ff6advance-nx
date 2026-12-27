@@ -768,8 +768,12 @@ static int FieldScene(int dw, int dh, int w, int h)
 
   /* ── camera: the middle of the old screen stays where it was ── */
   const float cx = s_fl.x + 128.0f, cy = s_fl.y + 112.0f, want = FieldHeight(cx, cy);
-  static int map, frame;
-  s_fl.h = map != s_fl.map || s_fl.frame > frame + 8 ? want : s_fl.h + (want - s_fl.h) * .12f;
+  static int map = -1, frame;
+  /* Anchor to the entry height while still following the original scroll. */
+  if (map != s_fl.map || s_fl.frame > frame + 8 || s_fl.frame < frame)
+    s_fl.h = want;
+  else if (!s_steady_camera)
+    s_fl.h += (want - s_fl.h) * .12f;
   map = s_fl.map; frame = s_fl.frame;
   const float pitch = .72f, dist = 560, near = 120, far = 1800;
   const float tgt[3] = {cx, s_fl.h * FLD_S, (cy + s_fl.h) * FLD_S};
