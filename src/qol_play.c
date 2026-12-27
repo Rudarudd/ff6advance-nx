@@ -6,6 +6,15 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "common_rtl.h"
 #include "common_cpu_infra.h"
@@ -161,9 +170,11 @@ static int SDLCALL WriteAuto(void *unused)
   int ok = f && fwrite(s_buf, 1, s_len, f) == s_len;
   if (f && fclose(f)) ok = 0;
 #ifdef _WIN32
-  if (ok) remove(path);
-#endif
+  /* Preserve the last good save if Windows refuses the replacement. */
+  if (ok) ok = MoveFileExA("saves/auto.tmp", path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
   if (ok) ok = rename("saves/auto.tmp", path) == 0;
+#endif
   fprintf(stderr, "[qol] autosave %s (%u bytes)\n", ok ? "written" : "FAILED", (unsigned)s_len);
   return 0;
 }
