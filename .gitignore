@@ -42,3 +42,12 @@ tools/cosim/build/
 *.sav
 *.nro
 __pycache__/
+
+# Windows launcher, private build product and local diagnostics
+/windows-build.log
+/windows-local/
+*.exe
+*.dll
+*.pdb
+*.sfc.bak
+*.smc.bak
