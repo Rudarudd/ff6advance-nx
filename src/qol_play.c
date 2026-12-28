@@ -22,6 +22,9 @@
 #include "snes/cart.h"
 #include "config.h"
 #include "host_main.h"
+#ifdef _WIN32
+#include "host_api.h"
+#endif
 #include "qol_ini.h"
 #include "qol_widescreen.h"
 #include "snes_osd.h"
@@ -329,13 +332,42 @@ static void BatteryAfterFrame(void)
 
 /* ── frame hooks ────────────────────────────────────────────────────────── */
 
+#ifdef _WIN32
+/* Keep the game's selectable speed separate from the host's Tab turbo.
+ * Poll once per simulated frame so keyboard repeat cannot flip the latch. */
+static int WindowsFastForward(int trigger)
+{
+  static int latched, was_t, was_tab;
+  const uint8_t *keys = g_window && SDL_GetKeyboardFocus() == g_window
+                            ? snesrecomp_sdl_get_keyboard_state() : NULL;
+  const int t = keys && keys[SDL_SCANCODE_T];
+  const int tab = keys && keys[SDL_SCANCODE_TAB];
+  const int plain = keys && !keys[SDL_SCANCODE_LALT] && !keys[SDL_SCANCODE_RALT] &&
+                    !keys[SDL_SCANCODE_LCTRL] && !keys[SDL_SCANCODE_RCTRL] &&
+                    !keys[SDL_SCANCODE_LGUI] && !keys[SDL_SCANCODE_RGUI];
+  if (!keys || !s_fast) latched = 0;
+  else if (plain && t && !was_t) {
+    latched = !latched;
+    snes_osd_push(latched ? "Fast-forward on" : "Fast-forward off", 1200);
+  }
+  was_t = t;
+  /* Re-arm a held multiplier if the host cleared turbo on Tab release. */
+  if (was_tab && !tab) snesrecomp_desktop_set_fast_forward(0);
+  was_tab = tab;
+  return keys && (trigger || latched || (plain && keys[SDL_SCANCODE_SPACE]));
+}
+#endif
+
 void QolPlayBeforeFrame(void)
 {
   uint8_t *w = Wram();
   BatteryAfterLoad();
   ApplyRates();
-  const int zr = (snesrecomp_desktop_pad_held() >> kGamepadBtn_R2) & 1;
-  snesrecomp_desktop_set_fast_forward(s_fast && zr ? s_fast : 0);
+  int fast = (snesrecomp_desktop_pad_held() >> kGamepadBtn_R2) & 1;
+#ifdef _WIN32
+  fast = WindowsFastForward(fast);
+#endif
+  snesrecomp_desktop_set_fast_forward(fast ? s_fast : 0);
   if (!w) return;
   AutoTick(w);
   DashBegin(w);
