@@ -734,6 +734,35 @@ static void Done(int x, int y)
   if (s_q < QUADS - 1) s_q++; else s_lost++;
 }
 static void Corner(int k, float x, float row, float h, float tx, float light) { At(k, x, row + h, h, tx, row, light, 255); }
+#ifdef _WIN32
+/* The height solver works one column at a time. Two adjacent columns can
+ * disagree by several tiles. A vertical strip between them used to sample
+ * that many pixels of unrelated artwork. Give both tiles the same vertex
+ * instead. Leave the solved heights for feet and object placement alone. */
+static void Land(const Relief *r)
+{
+  static float height[REL_H + 1][REL_W + 1];
+  for (int y = 0; y <= r->h; y++) for (int x = 0; x <= r->w; x++) {
+    float sum = 0, all = 0;
+    int n = 0, count = 0;
+    for (int j = y - 1; j <= y; j++) for (int i = x - 1; i <= x; i++) {
+      if (j < 0 || i < 0 || j >= r->h || i >= r->w) continue;
+      const float h = j < y ? r->lo[j][i] : r->hi[j][i];
+      all += h; count++;
+      if (r->kind[j][i] != REL_VOID) { sum += h; n++; }
+    }
+    height[y][x] = n ? sum / n : count ? all / count : 0;
+  }
+  for (int y = 0; y < r->h; y++) for (int x = 0; x < r->w; x++) {
+    for (int k = 0; k < 4; k++) {
+      const int i = x + (k >> 1), j = y + (k & 1);
+      const float X = (float)i * 16, Y = (float)j * 16;
+      Corner(k, X, Y, height[j][i], X, r->light[j][i]);
+    }
+    Done(x * 16, y * 16);
+  }
+}
+#else
 static void Land(const Relief *R)
 {
   for (int y = 0; y < R->h; y++) for (int x = 0; x < R->w; x++) {
@@ -760,6 +789,7 @@ static void Land(const Relief *R)
     }
   }
 }
+#endif
 #include "field_rock.inc"
 static int Same(const Run *a, const Run *b)
 {
@@ -801,6 +831,16 @@ static void Fronts(int n, int w)
     }
   }
 }
+/* Limit how far the inferred sides can stretch one column of artwork. */
+static float SideBack(float z, float back)
+{
+#ifdef _WIN32
+  return fmaxf(back, z - 2);
+#else
+  (void)z;
+  return back;
+#endif
+}
 static void Sides(int n, int w)
 {
   for (int i = 1; i <= n; i++) {
@@ -808,7 +848,12 @@ static void Sides(int n, int w)
     const int knee = q->set - (int)q->up;
     for (int s = -1; s < 2; s += 2) {
       const int x = q->x + s;
-      const float X = (float)q->x + (s > 0), tx = (float)q->x + .5f, light = s < 0 ? .70f : .56f;
+      const float X = (float)q->x + (s > 0), tx = (float)q->x + .5f;
+#ifdef _WIN32
+      const float light = s < 0 ? .86f : .76f;
+#else
+      const float light = s < 0 ? .70f : .56f;
+#endif
       for (int y = q->foot; y > q->top;) {
         int b = y;
         float back = q->back;                              /* no gap before what goes on behind */
@@ -822,9 +867,14 @@ static void Sides(int n, int w)
         const float ha = Height(q, y), hb = Height(q, b), za = (float)y + ha, zb = (float)b + hb;
         if (y > knee) {
           At(0, X, zb, hb, tx, (float)b, light, 0); At(1, X, za, ha, tx, (float)y - .5f, light, 0);
-          At(2, X, back, hb, tx, (float)b, light, 0); At(3, X, back, ha, tx, (float)y - .5f, light, 0);
+          At(2, X, SideBack(zb, back), hb, tx, (float)b, light, 0);
+          At(3, X, SideBack(za, back), ha, tx, (float)y - .5f, light, 0);
         } else {
+#ifdef _WIN32
+          const float d = fminf(2, q->up);
+#else
           const float d = q->lean > 0 && !s_green[(q->top + q->foot) >> 5][q->x >> 4] ? 400 : fminf(6, q->up);  /* a house is solid, a table is not */
+#endif
           At(0, X, zb, hb, tx, (float)b, light, 0); At(1, X, za, ha, tx, (float)y, light, 0);
           At(2, X, zb, fmaxf(hb - d, q->base), tx, (float)b, light, 0); At(3, X, za, fmaxf(ha - d, q->base), tx, (float)y, light, 0);
         }
@@ -843,8 +893,9 @@ static void Sides(int n, int w)
       e = k;
     }
     const float x0 = q->x, x1 = (float)s_r[e].x + 1, z = (float)q->top + q->h, ty = (float)q->top + .5f;
-    At(0, x0, q->back, q->h, x0, ty, 1.08f, 0); At(1, x0, z, q->h, x0, ty, 1.08f, 0);
-    At(2, x1, q->back, q->h, x1, ty, 1.08f, 0); At(3, x1, z, q->h, x1, ty, 1.08f, 0);
+    const float back = SideBack(z, q->back);
+    At(0, x0, back, q->h, x0, ty, 1.08f, 0); At(1, x0, z, q->h, x0, ty, 1.08f, 0);
+    At(2, x1, back, q->h, x1, ty, 1.08f, 0); At(3, x1, z, q->h, x1, ty, 1.08f, 0);
     Done(q->x, q->top);
   }
 }
@@ -872,6 +923,11 @@ static void Shadows(const Relief *r, int n)
       down[x] = fmaxf(down[x] - 5, fminf(h, 20));
       float l = 1 - fminf(cast / 18, 1) * .32f - fminf(down[x] / 20, 1) * .14f;
       if (h > 4) l = .5f;
+#ifdef _WIN32
+      /* Keep contact shadows, but the guessed silhouette can span a whole
+       * tile of bright floor. Only attenuate the added shadow, not the art. */
+      l = 1 - (1 - l) * .60f;
+#endif
       g_relief_dots[y][x][0] = s_run[y][x] ? s_r[s_run[y][x]].mark : 0;
       g_relief_dots[y][x][1] = (uint8_t)(l * 255);
     }
