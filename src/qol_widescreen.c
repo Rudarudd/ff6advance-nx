@@ -201,6 +201,14 @@ void QolWidescreenAfterConfig(void)
     s_pad.mask = QolPadParseChord(val);
   if (QolIniGet("WidescreenKey", val, sizeof val))
     s_toggle_key = ParseKey(val, SDL_SCANCODE_F10);
+#ifdef _WIN32
+  /* The desktop host owns F10 and Shift+F10 for state slot 10. Migrate
+   * the old default once, preserving other bindings (including None). */
+  if (s_toggle_key == SDL_SCANCODE_F10) {
+    s_toggle_key = SDL_SCANCODE_INSERT;
+    QolIniSet("WidescreenKey", "Insert");
+  }
+#endif
 
   {
     const char *name = (s_toggle_key == SDL_SCANCODE_UNKNOWN)
