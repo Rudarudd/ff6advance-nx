@@ -205,6 +205,21 @@ static void FieldLine(Ppu *p, int line)
       PpuRedrawLineLayers(p, line, p->screenEnabled[0] & ~0x10, p->screenEnabled[1] & ~0x10, true, tmp);
       for (int x = 0; x < 256; x++) s_fc.bg[y][x] = BatRgb(tmp[x]) | 0xFF000000u;
     } else memcpy(s_fc.bg[y], out, sizeof s_fc.bg[y]);
+#ifdef _WIN32
+    /* Keep the actual BG3 footprint from this scanline. If a sprite was
+     * here the layer buffers now contain the scenery-only redraw. A VRAM
+     * read later in the frame may already contain the next smoke tile. */
+    if (s_fx[y].flags) {
+      const int front = s_fx[y].flags & 32;
+      const PpuZbufType *ink = front ? main : sub;
+      for (int x = 0; x < 256; x++) {
+        const int layer = (main[x] >> 8) & 15;
+        if (((ink[x] >> 8) & 15) == 2 && (front || (PPU_mathEnabled(p) & (1 << layer))))
+          s_fc.bg[y][x] &= 0x00FFFFFFu;
+      }
+      s_fx[y].flags |= 128;
+    }
+#endif
   }
   if (y == 112) FieldMid(p);
 }
@@ -350,13 +365,14 @@ static int FieldBuilt(int set) { return 0x3089204000ull >> set & 1; }   /* 14 21
  * UVs address the live page, never an exported atlas. */
 static int s_buildings;
 #ifdef _WIN32
-enum { N_LIMIT = 12288, N_COL = REL_W*2, N_ROW = REL_H*2 };
+enum { N_LIMIT = 32766, N_COL = REL_W*2, N_ROW = REL_H*2 };
 typedef struct {
   int count, gables, wings, arches, stacks, paved;
-  int barrels, boilers, walks, grates, signs, flanks;
+  int barrels, boilers, walks, grates, signs, flanks, steps, rocks;
   int snow;
   uint32_t paving[32][16]; /* road, then snow from this map */
   uint8_t deck[N_ROW][N_COL];
+  uint8_t crag[2*N_ROW+1][2*N_COL+1];
   RelV face[N_LIMIT][4];
 } Narshe;
 static Narshe s_town, s_town_next;
@@ -365,10 +381,21 @@ static Narshe s_town, s_town_next;
 static float NDeck(int x, int y)
 {
   if (!s_buildings || (unsigned)x >= N_COL*8 || (unsigned)y >= N_ROW*8) return 0;
-  return s_town.deck[y/8][x/8];
+  const int height = s_town.deck[y/8][x/8];
+  if (height >= 128) return (height-128)*((y&7)+1)/8.0f;
+  if (height > 2 && (y&7) >= 5) return (float)(height - ((y&7)-4));
+  if (!height && s_town.rocks) {
+    /* Same diagonal as the two triangles in the terrain index buffer. */
+    const int i = x/4, j = y/4;
+    const float u = (x&3)*.25f, v = (y&3)*.25f;
+    const uint8_t (*z)[2*N_COL+1] = s_town.crag;
+    if (u+v <= 1) return (1-u-v)*z[j][i] + u*z[j][i+1] + v*z[j+1][i];
+    return (u+v-1)*z[j+1][i+1] + (1-u)*z[j+1][i] + (1-v)*z[j][i+1];
+  }
+  return (float)height;
 }
 static int s_models_default = 1;
-static GLuint s_fld_paving;
+static GLuint s_fld_paving, s_fld_last_fx;
 
 /* Use equality of adjacent pixels instead of palette indices or map tile
  * numbers. Palette swaps, relocated tiles and changes in brightness can
@@ -698,6 +725,158 @@ static void NStreet(Narshe *n, const RelIn *in, uint32_t tile[N_ROW][N_COL], int
   }
 }
 
+/* The Narshe steps are eight pixels apart. The first five are the tread,
+ * the last three the vertical riser. Shaded steps use the same profile. */
+static int NStepTile(uint32_t t)
+{
+  switch (t) {
+    case 0x5bb58d42u: case 0x6aa495acu:
+    case 0xa4e02e82u: case 0xcafeaab2u: return 1;
+    case 0x557b3e1cu: case 0xbb00f303u: return 2;
+    default: return 0;
+  }
+}
+static int NPavement(uint32_t t)
+{
+  return t == 0xc9000ae9u || t == 0x15398eddu || t == 0xa2270322u || t == 0x13dd90f7u;
+}
+static void NSteps(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
+{
+  static int16_t bottom[N_ROW][N_COL];
+  memset(bottom,0,sizeof bottom);
+  for (int y = h-1; y >= 0; y--) {
+    for (int x = 0; x < w;) {
+      if (!NStepTile(tile[y][x])) { x++; continue; }
+      const int left = x;
+      int end = y+1;
+      while (x < w && NStepTile(tile[y][x])) {
+        if (y+1 < h && bottom[y+1][x] > end) end = bottom[y+1][x];
+        x++;
+      }
+      if (x-left < 2 || (end == y+1 && (y == 0 ||
+          (!NStepTile(tile[y-1][left]) && !NStepTile(tile[y-1][x-1]))))) continue;
+      if (end-y > 8) end = y+8;
+      for (int k = left; k < x; k++) bottom[y][k] = (int16_t)end;
+    }
+  }
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    if (!bottom[y][x]) continue;
+    const int a = 8*x, b = a+8, row = y*8, rise = 3*(bottom[y][x]-y);
+    const int z = row+rise, front = z+5;
+    n->deck[y][x] = (uint8_t)rise;
+    NFace(n,148,NF(a,row,z),NF(a,row+5,front),NF(b,row,z),NF(b,row+5,front));
+    NFront(n,a,b,row+5,row+8,front,99);
+    for (int side = 0; side < 2; side++) {
+      const int k = x+(side ? 1 : -1), edge = side ? b : a, u = edge+(side ? -3 : 3);
+      if (k >= 0 && k < w && bottom[y][k] == bottom[y][x]) continue;
+      NFace(n,side ? 83 : 105,NF(edge,row,z),NP(edge,0,z,edge,row+8),
+            NF(edge,row+5,front),NP(edge,0,front,u,row+8));
+    }
+    if (!y || !bottom[y-1][x]) {
+      /* Join the high end to a free landing, without bending the
+       * neighboring buildings, gratings or another flight of steps. */
+      if (y && NPavement(tile[y-1][x]) && !n->deck[y-1][x]) {
+        n->deck[y-1][x] = (uint8_t)(128+rise);
+        NFace(n,127,NF(a,row-8,row-8),NF(a,row,z),NF(b,row-8,row-8),NF(b,row,z));
+      } else {
+        NFace(n,97,NF(a,row,z),NP(a,0,z,a,row+3),NF(b,row,z),NP(b,0,z,b,row+3));
+      }
+    }
+    n->steps++;
+  }
+}
+
+/* Signatures of exposed rock, the snowy lip and the foot of the cliff.
+ * Only contiguous groups count. Keep snowfields and paths at floor level. */
+static int NRock(uint32_t t)
+{
+  switch (t) {
+    case 0x4ff4b880u: case 0x800d6821u: case 0x740a4555u:
+    case 0x1b3cb3a1u: case 0x57ecc2feu: case 0x21ded498u:
+    case 0xb2c27cdau: case 0x9ba3e69fu: case 0x0d59212du:
+    case 0x1cf26d33u: case 0x9ed37bfdu: case 0x78b79280u: case 0x3d5486a9u:
+    case 0xe9d01e07u: case 0x5c46d2bdu: case 0x72bf7e29u: case 0x1b984d92u:
+    case 0x9be11671u: case 0x9b40648du: case 0x600c2110u:
+    case 0x88f22fbbu: case 0x646932d5u: case 0x32156a51u:
+    case 0x28c79b47u: case 0x855d71b3u: case 0x29534adcu: case 0x5cfd84ccu:
+    case 0x66e4e791u: case 0x387aa0dbu: case 0xa9031faau: return 16;
+    case 0xb1031d09u: case 0x707dee3cu: case 0x73d0783fu: case 0xb6b918a3u:
+    case 0x85576f01u: case 0xffee4cc8u: case 0xba42d78du: case 0xa403f2f0u:
+    case 0xf7455132u: case 0xe5eed8afu: case 0x15b830f1u: case 0x708e1584u:
+    case 0x16bd54bcu: case 0x53ea7455u: case 0x5cf7db03u: case 0xd184a6a4u:
+    case 0xe312d33au: case 0x36c59256u: case 0x7b8b5038u:
+    case 0xc71ed91bu: case 0x1f27b990u: case 0x13815b51u:
+    case 0x04cda7deu: case 0xe86810b2u: case 0x18f3e0e0u:
+    case 0xc6556c9bu: case 0xc1a4114au: case 0xe5f70adfu: return 11;
+    case 0x62102a07u: case 0x1ad009b1u: case 0xf89b95fbu: case 0xd7e4b0a5u:
+    case 0x77d0e5c6u: case 0xb18334aau: case 0x14de7d28u: case 0x95af9ecdu:
+    case 0x8d385c35u: case 0xbb5632d9u: case 0x0a4d0318u: case 0x00fb2c25u:
+    case 0xbf37dd48u: case 0xcf60bd3bu: case 0xad0277b7u: case 0x8c5dd72au:
+    case 0x902e8c69u: case 0x909d7326u: case 0x9992ae54u: case 0x087146c4u: return 6;
+    default: return 0;
+  }
+}
+static void NCliffs(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
+{
+  /* Shared edge samples close each solid to the original floor. At the
+   * rock face a drop of eight over eight has constant Z, a vertical wall.
+   * Midpoints let a one-cell-wide ridge keep its volume at a bend. */
+  static uint8_t rock[N_ROW+2][N_COL+2];
+  uint8_t (*ht)[2*N_COL+1] = n->crag;
+  memset(rock,0,sizeof rock);
+  memset(ht,0,sizeof n->crag);
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+    if (!n->deck[y][x]) rock[y+1][x+1] = (uint8_t)NRock(tile[y][x]);
+  /* Carry the upper shelf onto its snow cap, at most two tiles from
+   * a known lip. Never spread the height across a bridge or town. */
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    const uint32_t t = tile[y][x];
+    if (t != 0x3bb8b24au && t != 0x5f185e53u && t != 0x6f117a22u && t != 0xa27e7c46u) continue;
+    for (int i = 1; i <= 2; i++) {
+      if ((x >= i && rock[y+1][x+1-i] == 16) || (x+i < w && rock[y+1][x+1+i] == 16) ||
+          (y >= i && rock[y+1-i][x+1] == 16) || (y+i < h && rock[y+1+i][x+1] == 16)) {
+        rock[y+1][x+1] = 15;
+        break;
+      }
+    }
+  }
+  int cells = 0;
+  for (int y = 1; y <= h; y++) for (int x = 1; x <= w; x++) {
+    const int a = rock[y][x], b = rock[y][x+1], c = rock[y+1][x], d = rock[y+1][x+1];
+    if (!a || !(b || c || rock[y-1][x] || rock[y][x-1])) continue;
+    int i = 2*x-1, j = 2*y-1;
+    ht[j][i] = (uint8_t)a;
+    if (b) ht[j][i+1] = (uint8_t)((a+b)/2);
+    if (c) ht[j+1][i] = (uint8_t)((a+c)/2);
+    if (b && c && d) ht[j+1][i+1] = (uint8_t)((a+b+c+d)/4);
+    cells++;
+  }
+  /* Prefer the complete architecture to a truncated ring of cliffs. */
+  if (n->count + 4*cells >= N_LIMIT) return;
+  /* Never fold a face back through its neighbor. Four pixels down
+   * the map give us up to four pixels of vertical rock at fixed Z. */
+  for (int y = 2*h-1; y >= 0; y--) for (int x = 0; x <= 2*w; x++)
+    if (ht[y][x] > ht[y+1][x]+4) ht[y][x] = (uint8_t)(ht[y+1][x]+4);
+  /* Ease the back of each shelf into the ground. Limit the sideways
+   * stretch of a single texel while preserving a sharp, solid lip. */
+  for (int y = 1; y <= 2*h; y++) {
+    for (int x = 1; x <= 2*w; x++) {
+      if (ht[y][x] > ht[y-1][x]+3) ht[y][x] = (uint8_t)(ht[y-1][x]+3);
+      if (ht[y][x] > ht[y][x-1]+7) ht[y][x] = (uint8_t)(ht[y][x-1]+7);
+    }
+    for (int x = 2*w-1; x >= 0; x--)
+      if (ht[y][x] > ht[y][x+1]+7) ht[y][x] = (uint8_t)(ht[y][x+1]+7);
+  }
+  for (int y = 0; y < 2*h; y++) for (int x = 0; x < 2*w; x++) {
+    if (!ht[y|1][x|1]) continue;
+    const int a = ht[y][x], b = ht[y][x+1], c = ht[y+1][x], d = ht[y+1][x+1];
+    const int u = x*4, v = y*4;
+    const int light = 128 + (b+d-a-c) + (c+d-a-b)*2;
+    NFace(n,light,NF(u,v,v+a),NF(u,v+4,v+4+c),NF(u+4,v,v+b),NF(u+4,v+4,v+4+d));
+  }
+  n->rocks = cells;
+}
+
 /* Match architectural motifs in the unoccluded map, never in a frame
  * containing party sprites, snow, dialogue or the animated smoke. */
 static void BuildNarshe(Narshe *n, const RelIn *in)
@@ -705,7 +884,7 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
   static uint32_t tile[N_ROW][N_COL];
   static uint8_t peak[N_ROW][N_COL], gate[N_ROW][N_COL];
   const int w = in->w*2, h = in->h*2;
-  n->snow = 0;
+  n->snow = n->steps = n->rocks = 0;
   n->barrels = n->boilers = n->walks = n->grates = n->signs = n->flanks = 0;
   n->count = n->gables = n->wings = n->arches = n->stacks = n->paved = 0;
   if ((in->map != 0x13 && in->map != 0x14 && in->map != 0x20) ||
@@ -755,6 +934,7 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
          * of the ridge. Include it in both the roof and its ground mask. */
         if ((a == 0x25263b2cu && b == 0xa06b1b15u) ||
             (a == 0x2d3365c1u && b == 0x6d781c49u) ||
+            (a == 0xea186187u && b == 0x9caf118cu) ||
             (a == 0xd23a8108u && b == 0x5d6d919au)) { span += 8; break; }
         if (a != 0x08ad8b49u && a != 0x1d6a0fc2u && a != 0xcd0ab713u &&
             b != 0x2d218000u && b != 0x2cc128a1u && b != 0x81360d88u) break;
@@ -804,6 +984,8 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
     }
   }
   NStreet(n,in,tile,w,h);
+  NSteps(n,tile,w,h);
+  NCliffs(n,tile,w,h);
   /* Fall back to the uninterrupted page instead of a partial solid. */
   if (n->count == N_LIMIT) n->count = 0;
 }
@@ -845,9 +1027,9 @@ static void ReliefTake(void)
   /* Publish the model with the map that supplied its UVs. */
   s_town = s_town_next;
   if (s_rel_map == 0x13 || s_rel_map == 0x14 || s_rel_map == 0x20)
-    fprintf(stderr, "[narshe] map %d: %d gables, %d wings, %d arches, %d chimneys, %d extended roofs, %d signs, %d barrels, %d boilers, %d grates, %d walkways, %d faces\n",
+    fprintf(stderr, "[narshe] map %d: %d gables, %d wings, %d arches, %d chimneys, %d extended roofs, %d signs, %d barrels, %d boilers, %d grates, %d walkways, %d stair tiles, %d cliff tiles, %d faces\n",
             s_rel_map, s_town.gables, s_town.wings, s_town.arches, s_town.stacks, s_town.flanks, s_town.signs,
-            s_town.barrels, s_town.boilers, s_town.grates, s_town.walks, s_town.count);
+            s_town.barrels, s_town.boilers, s_town.grates, s_town.walks, s_town.steps, s_town.rocks, s_town.count);
 #endif
   s_rel_new = 1;
 }
@@ -1014,6 +1196,11 @@ static void FieldPage(void)
   int n = 0, bare = 0, apart = 0;
   for (int y = 12; y < 216; y += 17) for (int x = 13; x < 246; x += 19) {
     if (n >= 200 || s_fc.flat[y] || s_fc.full[y][x] >> 24 != NOBODY) continue;
+    /* A bright, animated plume is not a change in the town's lighting. */
+#ifdef _WIN32
+    if ((s_fl.map == 0x13 || s_fl.map == 0x14 || s_fl.map == 0x20) &&
+        (s_fx[y].flags & 128) && !(s_fc.bg[y][x] >> 24)) continue;
+#endif
     const uint32_t a = FieldDot(s_fl.x + x, s_fl.y + y, dx, dy), b = s_fc.full[y][x];
     if (!a) { bare++; continue; }
     for (int k = 0; k < 3; k++) { c0[n][k] = (uint8_t)(a >> k * 8); c1[n][k] = (uint8_t)(b >> k * 8); mine[k] += c0[n][k]; theirs[k] += c1[n][k]; }
@@ -1203,7 +1390,11 @@ static const char kPageF[] = GLSL_FLD(
      * This also prevents the side-wall UVs from repeating the smoke. */
     if (uBuildings != 0) {
       bool steam = cfg.y != 0 && inside > -32. && any(notEqual(effect(s, row, cfg, stone), stone));
-      u = vec4(steam ? .5 + .5 * (c - stone) : vec3(.5), 1.);
+      /* Trust the same frame that supplied the colour. Reserve the
+       * tile decoder for the outer margin and areas behind text. */
+      if ((cfg.y & 128) != 0 && inside >= overlap && !window)
+        steam = texelFetch(uBg, s, 0).a < .5;
+      u = vec4(steam ? (128. + 127. * (c - stone)) / 255. : vec3(128./255.), steam ? 1. : 0.);
       if (steam) c = stone;
     } else u = vec4(g, 1.);
     o = vec4(c, 1.);
@@ -1222,7 +1413,23 @@ static const char kGroundV[] = GLSL(
 static const char kGroundF[] = GLSL_FLD(
   in vec2 t; in float l; flat in float id; out vec4 o; uniform sampler2D uTop; uniform sampler2D uLow; uniform sampler2D uDots; uniform vec2 uOrg; uniform vec3 uSize;
   uniform float uBevel; uniform int uStraight; uniform vec4 uFieldView;
-  uniform sampler2D uPaving; uniform vec3 uTint;
+  uniform sampler2D uPaving; uniform vec3 uTint; uniform sampler2D uLastFx;
+  vec3 plume(ivec2 at) {
+    vec4 ink = texelFetch(uLow, at, 0);
+    vec4 above = texelFetch(uLow, at - ivec2(0,1), 0);
+    vec4 below = texelFetch(uLow, at + ivec2(0,1), 0);
+    /* Restrict filtering to the bottom contour. A single, unfiltered
+     * history frame damps a flashing row without leaving a long trail. */
+    vec3 value = ink.rgb;
+    bool rim = below.a < .5 && (ink.a > .5 || above.a > .5);
+    if (uFieldView.w > 1.) {
+      vec4 old = texelFetch(uLastFx, at, 0);
+      if (rim || (ink.a < .5 && below.a < .5 && old.a > .5))
+        value = mix(value,old.rgb,.38);
+    }
+    if (rim) value = .65 * value + .175 * (above.rgb + below.rgb);
+    return (value * 255. - 128.) / 127.;
+  }
   float contact(ivec2 p) {
     vec2 mark = texelFetch(uDots, p & (ivec2(uSize.xy) - 1), 0).rg;
     return mark.r == 0. ? mark.g : 1.;
@@ -1270,8 +1477,8 @@ static const char kGroundF[] = GLSL_FLD(
       vec2 screen = (gl_FragCoord.xy - .5 * uFieldView.xy) * vec2(192.,-224.) / uFieldView.y;
       vec2 pos = screen * ((560. - 112. * uFieldView.z) / (560. + screen.y * uFieldView.z));
       ivec2 at = ivec2(floor(vec2(256.,200.) + pos));
-      if (all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(512,384))))
-        c += (texelFetch(uLow, at, 0).rgb * 255. - 128.) / 127.;
+      if (all(greaterThanEqual(at, ivec2(0,1))) && all(lessThan(at, ivec2(512,383))))
+        c += plume(at);
     }
     o = vec4(clamp(c, 0., 1.), 1.); });
 static const char kBodyV[] = GLSL(
@@ -1333,6 +1540,7 @@ static void FieldInit(void)
   s_fld_prog[F_PAGE] = Program(kPageV, kPageF, "field page");
 #ifdef _WIN32
   s_fld_paving = Blank(16, 32, GL_NEAREST);
+  s_fld_last_fx = Blank(FLD_W, FLD_H, GL_LINEAR);
 #endif
   s_fld_full = Blank(256, 224, GL_NEAREST);
   s_fld_bg = Blank(256, 224, GL_NEAREST);
@@ -1515,9 +1723,13 @@ static void FieldLand(int wrap)
     s_multi(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, first, n, base);
 #ifdef _WIN32
     if (s_buildings) {
-      const GLsizei indices = s_town.count * 6;
-      const GLint vertex = s_surface.count * 4;
-      s_multi(GL_TRIANGLES, &indices, GL_UNSIGNED_SHORT, first, 1, &vertex);
+      /* Each batch reuses the same 16-bit element buffer. */
+      for (int i = 0; i < s_town.count; i += FLD_QUADS) {
+        const int left = s_town.count-i;
+        const GLsizei indices = (left > FLD_QUADS ? FLD_QUADS : left) * 6;
+        const GLint vertex = (s_surface.count+i) * 4;
+        s_multi(GL_TRIANGLES, &indices, GL_UNSIGNED_SHORT, first, 1, &vertex);
+      }
       s_quads += s_town.count;
     }
 #endif
@@ -1581,6 +1793,22 @@ static int FieldScene(int dw, int dh, int w, int h)
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_CULL_FACE);
   glBindFramebuffer(GL_FRAMEBUFFER, s_fld_fb);
+  int history = 0;
+#ifdef _WIN32
+  /* Swap only the effect attachment. Never accumulate the filtered
+   * output. Moving the camera, fading, or switching modes resets it. */
+  static int last_map = -1, last_x, last_y, last_frame, last_lit;
+  if (s_buildings && s_has_fx && s_town.stacks && s_fc.lit > 0) {
+    history = !s_fl.fresh && last_map == s_fl.map && last_frame+1 == s_fl.frame &&
+              last_x == s_fl.x && last_y == s_fl.y && last_lit == s_fc.lit;
+    GLuint old = s_fld_page[1];
+    s_fld_page[1] = s_fld_last_fx;
+    s_fld_last_fx = old;
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, s_fld_page[1], 0);
+    last_map = s_fl.map; last_frame = s_fl.frame;
+    last_x = s_fl.x; last_y = s_fl.y; last_lit = s_fc.lit;
+  } else last_map = -1;
+#endif
   glViewport(0, 0, FLD_W, FLD_H);
   glUseProgram(s_fld_prog[F_PAGE]);
   const GLuint use[8] = {s_fld_full, s_fld_bg, s_fld_word, s_fld_vram, s_fld_rgb, s_fld_dots, s_fld_room, s_fld_under};
@@ -1638,7 +1866,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   glUseProgram(s_fld_prog[F_GROUND]);
   glUniform1i(FU(F_GROUND, "uStraight"), s_buildings ? 2 : s_straight);
-  glUniform4f(FU(F_GROUND, "uFieldView"), (float)w, (float)h, lens, (float)s_has_fx);
+  glUniform4f(FU(F_GROUND, "uFieldView"), (float)w, (float)h, lens, (float)(s_has_fx + history));
   glUniform1f(FU(F_GROUND, "uBevel"), (float)s_fld_bevel);
   glUniformMatrix4fv(FU(F_GROUND, "uVP"), 1, GL_FALSE, vp.m);
   Bind(0, s_fld_page[0]); glUniform1i(FU(F_GROUND, "uTop"), 0);
@@ -1648,6 +1876,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glUniform3f(FU(F_GROUND, "uSize"), s_rel.w * 16.0f, s_rel.h * 16.0f, (float)wrap);
 #ifdef _WIN32
   if (s_buildings) {
+    Bind(4, s_fld_last_fx); glUniform1i(FU(F_GROUND, "uLastFx"), 4);
     Bind(3, s_fld_paving); glUniform1i(FU(F_GROUND, "uPaving"), 3);
     glUniform3f(FU(F_GROUND, "uTint"), s_fl.gain[0], s_fl.gain[1], s_fl.gain[2]);
   }
