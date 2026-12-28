@@ -1028,21 +1028,24 @@ static void NRearSpans(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
       NCross(tile[y][x-1],tile[y][x]) && tile[y][x-2] == 0x0e1f4ab1u &&
       tile[y][x+1] == 0x0e1f4ab1u && n->mark[top][x] == '.';
     if (!shortEnd && !longEnd) continue;
-    const int mid = x*8, b = top*8, e = y*8, z = e+32;
+    /* The long ridge joins a 40-pixel facade. The short pitch ends
+     * at the 32-pixel eaves of a six-row wing. Match their XYZ seams. */
+    const int wall = longEnd ? 40 : 32;
+    const int mid = x*8, b = top*8, e = y*8, z = e+wall;
     const int rise = shortEnd ? 16 : 24;
     for (int side = -1; side <= 1; side += 2) {
       const int edge = mid+side*24;
       NBed(n,side<0?edge:mid,side<0?mid:edge,side<0?b+24:b,side<0?b:b+24,e);
-      NFace(n,side<0?148:108,NF(mid,b,b+32+rise),NF(mid,e,z+rise),
-            NF(edge,b+24,b+56),NF(edge,e,z));
+      NFace(n,side<0?148:108,NF(mid,b,b+wall+rise),NF(mid,e,z+rise),
+            NF(edge,b+24,b+24+wall),NF(edge,e,z));
       if (longEnd) {
-        NFace(n,side<0?99:77,NF(edge,b+24,b+56),NF(edge,e,z),
-              NP(edge,0,b+56,edge-side*6,b+32),NP(edge,0,z,edge-side*6,e+8));
+        NFace(n,side<0?99:77,NF(edge,b+24,b+24+wall),NF(edge,e,z),
+              NP(edge,0,b+24+wall,edge-side*6,b+32),NP(edge,0,z,edge-side*6,e+8));
         /* The cross strip narrows to a point at the front gable. */
         const int l = side < 0 ? edge : mid, r = side < 0 ? mid : edge;
         NBed(n,l,r,e,e,e+24);
         const RelV end = NF(mid,e,z+rise);
-        NFace(n,140,NF(edge,e,z),NF(edge,e+24,e+64),end,end);
+        NFace(n,140,NF(edge,e,z),NF(edge,e+24,z+24),end,end);
         NMark(n,l/8,r/8,y,y+3,'w');
       }
     }
@@ -1282,13 +1285,14 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
     for (int j = y+4; j < h && j <= y+10; j++) {
       if (tile[j][x-1] != 0xcd0ab713u || tile[j][x] != 0x81360d88u ||
           j+1 >= h || n->mark[j+1][x] != 'w') continue;
-      const int mid = x*8, e = (j+1)*8, back = y*8, z = e+32;
-      /* The bottom edge follows the cross wing instead of a second
-       * peaked facade. Pin all three corners to that intersection. */
+      const int mid = x*8, e = (j+1)*8, back = y*8, z = e+32+32/3;
+      /* On the standard four-row wing, meet the raised trim at all
+       * three corners. A peaked edge here exposes a wedge of ground
+       * between the two roofs as the camera pans. */
       for (int side = -1; side <= 1; side += 2) {
         int edge = mid+side*24;
         NBed(n,side<0?edge:mid,side<0?mid:edge,side<0?back+22:back-2,side<0?back-2:back+22,e);
-        NFace(n,side<0?148:108,NF(mid,back,back+56),NF(mid,e,z+24),
+        NFace(n,side<0?148:108,NF(mid,back,back+56),NF(mid,e,z),
               NF(edge,back+24,back+56),NF(edge,e,z));
       }
       for (int k = 0; k < 3; k++) NMark(n,x-1-k,x+1+k,y+k,j+1,'r');
