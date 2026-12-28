@@ -14,6 +14,12 @@ enum { FLD_W = 512, FLD_H = 384,                           /* the piece of map t
        FLD_WHO = 64, NOBODY = 255, SOMEBODY = 254, UNPAINTED = 253,
        F_NMI = 0x0182, F_SCROLL = 0x5C, F_SCROLL2 = 0x64, F_MAP = 0x82, F_SET = 0x524, F_SIZE = 0x86, F_PROPS = 0x7600,
        F_LAYOUT = 0x10000, F_LAYOUT2 = 0x14000, F_TILES = 0x1C000, F_TILES2 = 0x1C800 };
+/* Each worker owns its scanline. Save the live effect scroll before a
+ * dialogue window can repurpose BG3, including any per-line motion. */
+typedef struct { uint16_t x, y, chars, flags; } FieldFx;
+static FieldFx s_fx[224];
+static int s_straight, s_has_fx;
+static float s_straight_lens = .52f;
 static struct {
   uint32_t full[224][256];                                 /* the picture; top byte: whose, NOBODY, or 0 where it is no scenery */
   uint32_t bg[224][256];                                   /* what is behind people, where memory cannot tell (`redraw`) */
@@ -35,6 +41,7 @@ static SDL_atomic_t s_rel_done;
 static int s_rel_map = -1, s_rel_new;
 static int s_fld_ready, s_fld_failed;
 #if defined(_WIN32)
+static int s_straight_default = 1;
 static int s_fld_bevel = 0;
 static const int s_fld_full_rows = 1;
 static const float s_fld_backing = .78f;
@@ -46,7 +53,7 @@ static const float s_fld_backing = .30f;
 static float s_fld_perspective = 1.0f;
 #endif
 enum { F_GROUND, F_BODY, F_PAGE };
-static GLuint s_fld_prog[3], s_fld_full, s_fld_bg, s_fld_ui, s_fld_vao, s_fld_vbo, s_fld_ebo,
+static GLuint s_fld_prog[3], s_fld_full, s_fld_bg, s_fld_fx, s_fld_ui, s_fld_vao, s_fld_vbo, s_fld_ebo,
               s_fld_dots, s_fld_word, s_fld_vram, s_fld_rgb, s_fld_room, s_fld_under, s_fld_page[2], s_fld_fb;
 
 static int InField(void)
@@ -141,6 +148,24 @@ static bool FieldWants(Ppu *p, int line)
   if (y == 112) FieldMid(p);
   return false;
 }
+static FieldFx FieldEffect(const Ppu *p, int window)
+{
+  FieldFx fx = {0};
+  /* Only translucent Mode 1 map effects. Reject text, opaque layers and
+   * unsupported tile shapes rather than carrying window graphics outside. */
+  if (window || (p->bgmode & 7) != 1 || PPU_forcedBlank(p) || PPU_bigTiles(p, 2) ||
+      !PPU_addSubscreen(p) || PPU_preventMathMode(p) == 3) return fx;
+  const int main = p->screenEnabled[0], sub = p->screenEnabled[1], math = PPU_mathEnabled(p);
+  const int front = (main & math & 4) && (sub & 3);
+  const int behind = (sub & 4) && (main & math & 3);
+  if (!front && !behind) return fx;
+  fx.x = p->hScroll[2];
+  fx.y = (uint16_t)(p->vScroll[2] + 1);  /* line one is pixel row zero */
+  fx.chars = (uint16_t)PPU_bgTileAdr(p, 2);
+  fx.flags = (uint16_t)(16 | (p->bgXsc[2] & 3) | (PPU_halfColor(p) ? 4 : 0) |
+                        (PPU_subtractColor(p) ? 8 : 0) | (front ? 32 : 0));
+  return fx;
+}
 static void FieldLine(Ppu *p, int line)
 {
   const int y = line - 1;
@@ -154,6 +179,7 @@ static void FieldLine(Ppu *p, int line)
    * itself has two, by turns: a door that opens goes to the other. */
   const int paper = (PPU_bgTilemapAdr(p, 0) & ~0x400) != 0x4800, text = PPU_bgTilemapAdr(p, 2) != 0x5800, was = s_fc.flat[y];
   s_fc.flat[y] = (uint8_t)(paper || text);
+  if (s_fld_full_rows) s_fx[y] = FieldEffect(p, paper || text);
   if (was || paper || text) memset(ui, 0, sizeof s_fc.ui[y]);
   int any = 0;
   if (paper) memset(out, 0, sizeof s_fc.full[y]);
@@ -173,7 +199,7 @@ static void FieldLine(Ppu *p, int line)
     out[x] = 0;
   }
   s_fc.any[y] = (uint8_t)any;
-  if (s_fc.redraw && !paper) {
+  if ((s_fc.redraw || s_fld_full_rows) && !paper) {
     if (any) {
       uint32_t tmp[256];
       PpuRedrawLineLayers(p, line, p->screenEnabled[0] & ~0x10, p->screenEnabled[1] & ~0x10, true, tmp);
@@ -623,6 +649,7 @@ static const char kPageF[] = GLSL_FLD(
   uniform float uBacking;
   uniform sampler2D uFull; uniform sampler2D uBg; uniform usampler2D uWord; uniform usampler2D uVram; uniform sampler2D uRgb;
   uniform sampler2D uDots; uniform sampler2D uRoom; uniform usampler2D uUnder;
+  uniform usampler2D uFx; uniform float uFxLight;
   uniform ivec2 uOrg; uniform ivec2 uWin; uniform ivec2 uFar; uniform ivec4 uSize; uniform ivec4 uChars; uniform vec4 uGain; uniform vec3 uBack; uniform int uRedraw;
   int dot4(int e, int chars, ivec2 p) {
     if ((e & 0x4000) != 0) p.x = 7 - p.x;
@@ -634,6 +661,26 @@ static const char kPageF[] = GLSL_FLD(
     return c == 0 ? 0 : (e >> 10 & 7) << 4 | c;
   }
   vec3 rgb(int c) { return texelFetch(uRgb, ivec2(c, 0), 0).rgb; }
+  int wordAt(int a) { return int(texelFetch(uVram, ivec2(a & 127, (a >> 7) & 255), 0).r); }
+  /* The terrain lookup covers BG1 and BG2 only. Continue the active BG3
+   * scroll into the extra border, respecting screen blocks and tile flips. */
+  vec3 effect(ivec2 s, int row, ivec2 cfg, vec3 ground) {
+    ivec2 p = s + ivec2(texelFetch(uFx, ivec2(0, row), 0).rg);
+    int flags = cfg.y;
+    int block = ((flags & 1) != 0 ? (p.x >> 8) & 1 : 0);
+    if ((flags & 2) != 0 && (p.y & 256) != 0) block += 1 + (flags & 1);
+    int e = wordAt(0x5800 + 1024 * block + ((p.y >> 3) & 31) * 32 + ((p.x >> 3) & 31));
+    int y = (p.y & 7) ^ ((e & 0x8000) != 0 ? 7 : 0);
+    int x = (p.x & 7) ^ ((e & 0x4000) != 0 ? 0 : 7);
+    int bits = wordAt(cfg.x + (e & 1023) * 8 + y) >> x;
+    int index = (bits & 1) | ((bits >> 7) & 2);
+    if (index == 0) return ground;
+    vec3 ink = rgb(((e >> 10) & 7) * 4 + index) * uFxLight;
+    vec3 result = ink + ground;
+    if ((flags & 8) != 0) result = (flags & 32) != 0 ? ink - ground : ground - ink;
+    if ((flags & 4) != 0) result *= .5;
+    return clamp(result, vec3(0.), vec3(uFxLight));
+  }
   int look(ivec2 m, out int low) {
     ivec2 p = m & (uSize.xy - 1); ivec2 q = (m + uFar) & (uSize.zw - 1);
     int ea = int(texelFetch(uWord, p >> 3, 0).r); int eb = int(texelFetch(uWord, q >> 3, 0).g);
@@ -655,28 +702,61 @@ static const char kPageF[] = GLSL_FLD(
     float far = clamp(-inside / 100., 0., 1.);
     vec3 k = uGain.rgb * mix(1. - smoothstep(0., .16, far), 1., uGain.a);
     c *= k; g *= k;
+    ivec2 s = m - uWin;
+    int row = int(gl_FragCoord.y);
+    ivec2 cfg = ivec2(0);
+    if (uFxLight > 0.) cfg = ivec2(texelFetch(uFx, ivec2(1, row), 0).rg);
+    /* Use a single composite at each pixel. Blend to the native image over
+     * a short overlap, and fade before offscreen tile data can wrap around. */
+    bool window = (cfg.y & 64) != 0;
+    float overlap = max(cfg.y != 0 ? 8. : 1., 1. + 22. * (1. - uGain.a));
+    if (cfg.y != 0 && (inside < overlap || window) && inside > -32.) {
+      c = mix(c, effect(s, row, cfg, c), 1. - smoothstep(12., 32., -inside));
+      if (!stands) g = c;
+    }
     if (inside > 0.) {
-      ivec2 s = m - uWin; vec4 v = texelFetch(uFull, s, 0); int who = int(v.a * 255. + .5);
-      float soft = smoothstep(0., 1. + 22. * (1. - uGain.a), inside);
+      vec4 v = texelFetch(uFull, s, 0); int who = int(v.a * 255. + .5);
+      float soft = smoothstep(0., overlap, inside);
       if (who != 255 && who != 0 && uRedraw != 0) { v = texelFetch(uBg, s, 0); who = 255; }
       if (who == 253) { v = vec4(top != 0 ? rgb(top) : rgb(0), 1.); who = 255; }
-      if (who == 255) { c = mix(c, v.rgb, soft); if (!stands) g = c; }
+      if (who == 255) { c = mix(c, window ? effect(s, row, cfg, v.rgb) : v.rgb, soft); if (!stands) g = c; }
     }
     o = vec4(c, 1.); u = vec4(g, 1.);
   });
 static const char kGroundV[] = GLSL(
   layout(location = 0) in vec3 aP; layout(location = 1) in vec2 aT; layout(location = 2) in vec2 aL; uniform mat4 uVP; uniform vec4 uOff; out vec2 t; out float l; flat out float id;
-  void main() { t = aT / 8. + uOff.zw; l = aL.x / 128.; id = aL.y; gl_Position = uVP * vec4(aP * vec3(.125, .17677670, .17677670) + vec3(uOff.x, 0., uOff.y), 1.); });
+  uniform int uStraight;
+  void main() {
+    t = aT / 8. + uOff.zw; l = aL.x / 128.; id = aL.y;
+    vec3 p = aP * vec3(.125, .17677670, .17677670) + vec3(uOff.x, 0., uOff.y);
+    /* One perspective plane preserves every straight line in the artwork.
+     * The inferred relief still controls light and contact shadows. */
+    if (uStraight != 0 && id == 254.) p = vec3(t.x, 0., t.y * 1.41421356);
+    gl_Position = uVP * vec4(p, 1.);
+  });
 static const char kGroundF[] = GLSL_FLD(
   in vec2 t; in float l; flat in float id; out vec4 o; uniform sampler2D uTop; uniform sampler2D uLow; uniform sampler2D uDots; uniform vec2 uOrg; uniform vec3 uSize;
-  uniform float uBevel;
+  uniform float uBevel; uniform int uStraight;
+  float contact(ivec2 p) {
+    vec2 mark = texelFetch(uDots, p & (ivec2(uSize.xy) - 1), 0).rg;
+    return mark.r == 0. ? mark.g : 1.;
+  }
   void main() {
     vec2 w = fwidth(t); float shade = l; vec3 c;
     ivec2 tilePixel = ivec2(floor(t)) & (ivec2(uSize.xy) - 1);
     vec2 i = floor(t - .5) + .5; vec2 f = t - i; vec2 q = (i + clamp((f - .5) / max(w, vec2(1e-3)) + .5, 0., 1.) - uOrg) / vec2(512., 384.);
     /* 254 is the continuous surface. The top page already includes both
      * original background layers, regardless of the inferred object mask. */
-    if (id == 254.) c = texture(uTop, q).rgb;
+    if (id == 254.) {
+      c = texture(uTop, q).rgb;
+      if (uStraight != 0) {
+        /* Filter the solver's cast shadow, leaving the actual pixels sharp. */
+        float shadeAt = .4 * contact(tilePixel) + .15 * (
+          contact(tilePixel + ivec2(2,0)) + contact(tilePixel - ivec2(2,0)) +
+          contact(tilePixel + ivec2(0,2)) + contact(tilePixel - ivec2(0,2)));
+        shade = (1. + (l - 1.) * .80) * mix(1., shadeAt, .72);
+      }
+    }
     else if (id > .5 && id < 254.5) {
       if (abs(texelFetch(uDots, tilePixel, 0).r * 255. - id) > .5) discard;
       c = texture(uTop, q).rgb;
@@ -692,12 +772,19 @@ static const char kGroundF[] = GLSL_FLD(
     }
     o = vec4(c * shade, 1.); });
 static const char kBodyV[] = GLSL(
-  uniform mat4 uVP; uniform vec4 uBox; uniform vec3 uFoot; out vec2 t;
+  uniform mat4 uVP; uniform vec4 uBox; uniform vec3 uFoot; uniform float uWho; out vec2 t;
   void main() { vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1); t = mix(uBox.xy, uBox.zw, q);
+    if (uWho < 0.) {
+      gl_Position = uVP * vec4(t.x + uFoot.x, 0., uFoot.z + t.y * 1.41421356, 1.);
+      t = q * 2. - 1.; return;
+    }
     gl_Position = uVP * vec4(t.x + uFoot.x, uFoot.y - t.y * 1.41421356, uFoot.z, 1.); });
 static const char kBodyF[] = GLSL_FLD(
   in vec2 t; out vec4 o; uniform sampler2D uT; uniform float uWho;
   void main() {
+    if (uWho < 0.) {
+      o = vec4(0., 0., 0., .36 * (1. - smoothstep(.04, 1., dot(t, t)))); return;
+    }
     vec2 i = floor(t); vec4 c = texelFetch(uT, ivec2(i), 0);
     if (abs(c.a * 255. - uWho) > .5) discard;
     o = vec4(c.rgb, 1.); });
@@ -719,25 +806,29 @@ static void FieldInit(void)
 #ifdef _WIN32
   if (QolIniGet("FieldSurface", setting, sizeof setting))
     s_surface_default = SDL_strcasecmp(setting, "off") && SDL_strcasecmp(setting, "false") && strcmp(setting, "0");
-  fprintf(stderr, "[field] connected scenery %s, hold G to compare, End for 2D\n", s_surface_default ? "on" : "off");
+  if (QolIniGet("FieldStraight", setting, sizeof setting))
+    s_straight_default = SDL_strcasecmp(setting, "off") && SDL_strcasecmp(setting, "false") && strcmp(setting, "0");
+  fprintf(stderr, "[field] connected scenery %s, straight lines %s, hold G to compare, End for 2D\n",
+          s_surface_default ? "on" : "off", s_surface_default && s_straight_default ? "on" : "off");
 #endif
   if (QolIniGet("FieldPixelBevel", setting, sizeof setting))
     s_fld_bevel = !SDL_strcasecmp(setting, "on") || !strcmp(setting, "1") || !SDL_strcasecmp(setting, "true");
   if (QolIniGet("FieldPerspective", setting, sizeof setting)) {
     long n = strtol(setting, &end, 10);
-    if (end != setting && !*end && n >= 0 && n <= 100) s_fld_perspective = (float)n / 100;
+    if (end != setting && !*end && n >= 0 && n <= 100) s_straight_lens = s_fld_perspective = (float)n / 100;
   }
 #if defined(_WIN32) && SNESRECOMP_SDL3
   int interval = 0;
   if (SDL_GL_GetSwapInterval(&interval))
     fprintf(stderr, "[field] OpenGL swap interval %d, perspective %.0f%%, pixel bevel %s\n",
-            interval, 100 * s_fld_perspective, s_fld_bevel ? "on" : "off");
+            interval, 100 * (s_surface_default && s_straight_default ? s_straight_lens : s_fld_perspective), s_fld_bevel ? "on" : "off");
 #endif
   s_fld_prog[F_GROUND] = Program(kGroundV, kGroundF, "field ground");
   s_fld_prog[F_BODY] = Program(kBodyV, kBodyF, "field body");
   s_fld_prog[F_PAGE] = Program(kPageV, kPageF, "field page");
   s_fld_full = Blank(256, 224, GL_NEAREST);
   s_fld_bg = Blank(256, 224, GL_NEAREST);
+  if (s_fld_full_rows) s_fld_fx = Table(GL_RG16UI, 2, FLD_H, GL_RG_INTEGER, GL_UNSIGNED_SHORT);
   s_fld_ui = Blank(256, 224, GL_LINEAR);
   s_fld_dots = Table(GL_RG8, REL_PW, REL_PH, GL_RG, GL_UNSIGNED_BYTE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -771,6 +862,29 @@ static void FieldInit(void)
   if (s_failed) { s_failed = 0; s_fld_failed = 1; }
   s_fld_ready = 1;
 }
+/* Outside the original picture or behind a window, borrow the closest
+ * valid map row's registers. Never use the window's own scroll or tiles.
+ * Leave ordinary disabled gameplay rows alone. */
+static int FieldEffectRows(FieldFx rows[FLD_H])
+{
+  int prev = -1, next = 9, active = 0;
+  for (int i = 0; i < FLD_H; i++) {
+    const int y = i - FLD_Y;
+    while (next <= 213 && (next < y || !s_fx[next].flags)) {
+      if (s_fx[next].flags) prev = next;
+      next++;
+    }
+    const int inside = y >= 9 && y <= 213;
+    int pick = next <= 213 && (prev < 0 || next - y < y - prev) ? next : prev;
+    if (inside && !s_fc.flat[y]) pick = y;
+    rows[i] = pick >= 0 ? s_fx[pick] : (FieldFx){0};
+    if (rows[i].flags) {
+      if (inside && s_fc.flat[y]) rows[i].flags |= 64;
+      active = 1;
+    }
+  }
+  return active;
+}
 /* To the graphics card, only what is not there yet. */
 static void FieldUpload(void)
 {
@@ -785,7 +899,8 @@ static void FieldUpload(void)
   if (s_rel_new) BuildSurface(&s_rel);
   const uint8_t *keys = snesrecomp_sdl_get_keyboard_state();
   const int compare = keys && keys[SDL_SCANCODE_G] && SDL_GetKeyboardFocus();
-  const int surface = s_surface.count && (s_surface_default != compare);
+  const int surface = s_surface.count && (s_surface_default || compare);
+  s_straight = surface && (s_surface_default ? s_straight_default != compare : s_straight_default);
   if (surface != s_surface_on) { s_surface_on = surface; upload = 1; }
   if (surface) { mesh = s_surface.mesh[0]; quads = s_surface.count; }
 #endif
@@ -831,6 +946,15 @@ static void FieldUpload(void)
   }
   /* Drawings the game moves: water, fire. In one piece, from the first changed row to the last. */
   int a = 256, b = -1;
+  FieldFx rows[FLD_H];
+  s_has_fx = s_straight && s_fl.lit > 0 && FieldEffectRows(rows);
+  if (s_has_fx) {
+    glBindTexture(GL_TEXTURE_2D, s_fld_fx);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, FLD_H, GL_RG_INTEGER, GL_UNSIGNED_SHORT, rows);
+    /* BG3 can reference any character bank, including tiles outside the
+     * usual BG1/BG2 update ranges. Refresh all 64 KiB on these frames. */
+    a = 0; b = 255;
+  }
   for (int l = 0; l < 2; l++) for (int y = s_look.chars[l] >> 7, end = y + 128; y < end; y++)
     if (memcmp(vram + (y & 255) * 128, g_ppu->vram + (y & 255) * 128, 256)) { if ((y & 255) < a) a = y & 255; if ((y & 255) > b) b = y & 255; }
   if (b >= a) {
@@ -839,7 +963,7 @@ static void FieldUpload(void)
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, a, 128, b - a + 1, GL_RED_INTEGER, GL_UNSIGNED_SHORT, vram + a * 128);
   }
   Refresh(s_fld_full, 256, 224, (const uint8_t *)s_fc.full, (uint8_t *)held[0]);
-  if (s_fc.redraw) Upload(s_fld_bg, 256, 224, (const uint8_t *)s_fc.bg);
+  if (s_fc.redraw || s_straight) Upload(s_fld_bg, 256, 224, (const uint8_t *)s_fc.bg);
   Refresh(s_fld_ui, 256, 224, (const uint8_t *)s_fc.ui, (uint8_t *)held[1]);
 }
 /* Where the game itself shows the map coming round again, so does this;
@@ -929,6 +1053,9 @@ static int FieldScene(int dw, int dh, int w, int h)
   const GLuint use[8] = {s_fld_full, s_fld_bg, s_fld_word, s_fld_vram, s_fld_rgb, s_fld_dots, s_fld_room, s_fld_under};
   static const char *const name[8] = {"uFull", "uBg", "uWord", "uVram", "uRgb", "uDots", "uRoom", "uUnder"};
   for (int i = 0; i < 8; i++) { Bind(i, use[i]); glUniform1i(FU(F_PAGE, name[i]), i); }
+  if (s_has_fx) Bind(8, s_fld_fx);
+  glUniform1i(FU(F_PAGE, "uFx"), s_has_fx ? 8 : 3);
+  glUniform1f(FU(F_PAGE, "uFxLight"), s_has_fx ? s_fl.lit : 0);
   const uint32_t nothing = s_fl.back;
   glUniform2i(FU(F_PAGE, "uOrg"), s_fl.x - FLD_X, s_fl.y - FLD_Y);
   glUniform2i(FU(F_PAGE, "uWin"), s_fl.x, s_fl.y);
@@ -937,7 +1064,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glUniform4i(FU(F_PAGE, "uChars"), s_look.chars[0], s_look.chars[1], s_fc.on & 1, s_fc.on & 2);
   glUniform4f(FU(F_PAGE, "uGain"), s_fl.gain[0], s_fl.gain[1], s_fl.gain[2], s_fl.conf);
   glUniform3f(FU(F_PAGE, "uBack"), (nothing & 255) / 255.0f, (nothing >> 8 & 255) / 255.0f, (nothing >> 16 & 255) / 255.0f);
-  glUniform1i(FU(F_PAGE, "uRedraw"), s_fc.redraw);
+  glUniform1i(FU(F_PAGE, "uRedraw"), s_fc.redraw || s_straight);
   /* Where the layers provide no floor, the fallback is shaded again by the
    * ground pass. Avoid making this exposed strip almost black. */
   glUniform1f(FU(F_PAGE, "uBacking"), s_fld_backing);
@@ -956,9 +1083,11 @@ static int FieldScene(int dw, int dh, int w, int h)
   /* At 45 degrees the height term cancels out of each projected map row.
    * Blend from orthographic to the old lens with the same scale at the
    * target and matching clip planes. People and scenery share this matrix. */
-  const float lens = s_fld_perspective, pitch = .7853981634f + lens * (.72f - .7853981634f);
+  const float lens = s_straight ? s_straight_lens : s_fld_perspective;
+  const float pitch = .7853981634f + (s_straight ? 0 : lens * (.72f - .7853981634f));
   const float dist = 560, near = 120, far = 1800, flat = (1 - lens) * dist;
-  const float tgt[3] = {cx, s_fl.h * FLD_S, (cy + s_fl.h) * FLD_S};
+  const float anchor = s_straight ? 0 : s_fl.h;
+  const float tgt[3] = {cx, anchor * FLD_S, (cy + anchor) * FLD_S};
   const float eye[3] = {tgt[0], tgt[1] + sinf(pitch) * dist, tgt[2] + cosf(pitch) * dist};
   const Mat proj = {{2 * dist * (7 / 6.0f) * h / 224 / w, 0, 0, 0, 0, 2 * dist / 224, 0, 0,
                      0, 0, (lens * (far + near) + 2 * flat) / (near - far), -lens,
@@ -974,6 +1103,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glClearColor(0, 0, 0, 1);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   glUseProgram(s_fld_prog[F_GROUND]);
+  glUniform1i(FU(F_GROUND, "uStraight"), s_straight);
   glUniform1f(FU(F_GROUND, "uBevel"), (float)s_fld_bevel);
   glUniformMatrix4fv(FU(F_GROUND, "uVP"), 1, GL_FALSE, vp.m);
   Bind(0, s_fld_page[0]); glUniform1i(FU(F_GROUND, "uTop"), 0);
@@ -997,13 +1127,33 @@ static int FieldScene(int dw, int dh, int w, int h)
   glUniformMatrix4fv(FU(F_BODY, "uVP"), 1, GL_FALSE, vp.m);
   Bind(0, s_fld_full); glUniform1i(FU(F_BODY, "uT"), 0);
   const GLint foot_at = FU(F_BODY, "uFoot"), box_at = FU(F_BODY, "uBox"), who_at = FU(F_BODY, "uWho");
+  if (s_straight) {
+    /* Ground the upright sprites. Skip small particles and actors whose
+     * feet are hidden behind a structure, the frame or a text window. */
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUniform1f(who_at, -1);
+    glUniform3f(foot_at, (float)s_fl.x, 0, s_fl.y * FLD_S);
+    for (int k = 0; k < n; k++) {
+      const int x0 = s_fc.body[k].x, x1 = s_fc.body[k].x1, foot = s_fc.body[k].foot;
+      if (x1-x0 < 12 || x1-x0 > 32 || foot-s_fc.body[k].y < 19 || foot < 12 || foot > 214) continue;
+      int feet = 0;
+      for (int y = foot-3; y < foot; y++) for (int x = x0; x < x1; x++)
+        if (x >= 8 && x < 248 && (s_fc.full[y][x] >> 24) == (uint32_t)(k+1)) feet++;
+      if (feet < 4) continue;
+      const float center = .5f * (x0 + x1), radius = .59f * (x1 - x0);
+      glUniform4f(box_at, center-radius, foot-4.5f, center+radius, foot+2.5f);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    glDisable(GL_BLEND);
+  }
   for (int i = 0; i < n; i++) {
     const int k = order[i], foot = s_fc.body[k].foot;
     float row = s_fl.y + foot - 4.0f;
 #ifdef _WIN32
     if (s_surface_on) row = (float)(s_fl.y + foot);
 #endif
-    const float g = FieldHeight(s_fl.x + (s_fc.body[k].x + s_fc.body[k].x1) / 2.0f, row);
+    const float g = s_straight ? 0 : FieldHeight(s_fl.x + (s_fc.body[k].x + s_fc.body[k].x1) / 2.0f, row);
     glUniform3f(foot_at, (float)s_fl.x, (g + foot) * FLD_S, (s_fl.y + foot + g) * FLD_S);
     glUniform4f(box_at, s_fc.body[k].x, s_fc.body[k].y, s_fc.body[k].x1, s_fc.body[k].y1);
     glUniform1f(who_at, (float)(k + 1));
