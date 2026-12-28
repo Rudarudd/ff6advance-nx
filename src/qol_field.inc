@@ -371,6 +371,9 @@ typedef struct {
   int barrels, boilers, walks, grates, signs, flanks, steps, rocks;
   int snow;
   uint32_t paving[32][16]; /* road, then snow from this map */
+  int cols, rows;
+  uint32_t pattern[N_ROW][N_COL];
+  char mark[N_ROW][N_COL];  /* diagnostic grid, published with the mesh */
   uint8_t deck[N_ROW][N_COL];
   uint8_t crag[2*N_ROW+1][2*N_COL+1];
   RelV face[N_LIMIT][4];
@@ -452,7 +455,7 @@ static void NWalls(Narshe *n, int a, int b, int e, int z, int back)
 static void NFootprint(Narshe *n, int a, int b, int left, int right, int z, int snow)
 {
   if (n->count >= N_LIMIT || !(snow ? n->snow : n->paved)) return;
-  NFace(n,snow ? 122 : 99, NF(a,left,left),NF(a,z,z),NF(b,right,right),NF(b,z,z));
+  NFace(n,snow ? 128 : 122, NF(a,left,left),NF(a,z,z),NF(b,right,right),NF(b,z,z));
   RelV *v = n->face[n->count-1];
   for (int i = 0; i < 4; i++) {
     v[i].id = snow ? 252 : 253;
@@ -486,8 +489,8 @@ static void NGable(Narshe *n, int mid, int e, int half, int height, int depth, i
      * stepped outline on the ground, including the outer two bays. */
     NFootprint(n,a-16,mid-8,e+7-depth,peak-depth-1,z,snow);
     NFootprint(n,mid-8,mid,peak-depth-1,peak-depth-1,z,snow);
-  } else NBed(n,a,mid,e-depth-1,peak-depth-1,z);
-  NFootprint(n,mid,b,peak-depth-1,e-depth-1,z,snow);
+  } else NBed(n,a,mid,e-depth-2,peak-depth-2,z);
+  NFootprint(n,mid,b,peak-depth-2,e-depth-2,z,snow);
   NShadow(n,a,b,z);
   NWalls(n,a,b,e,z,back);
   const RelV l = NF(a,e,z), r = NF(b,e,z), p = NF(mid,peak,z);
@@ -816,6 +819,10 @@ static int NRock(uint32_t t)
     default: return 0;
   }
 }
+static int NSnow(uint32_t t)
+{
+  return t == 0x3bb8b24au || t == 0x5f185e53u || t == 0x6f117a22u || t == 0xa27e7c46u;
+}
 static void NCliffs(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
 {
   /* Shared edge samples close each solid to the original floor. At the
@@ -831,7 +838,7 @@ static void NCliffs(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
    * a known lip. Never spread the height across a bridge or town. */
   for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
     const uint32_t t = tile[y][x];
-    if (t != 0x3bb8b24au && t != 0x5f185e53u && t != 0x6f117a22u && t != 0xa27e7c46u) continue;
+    if (!NSnow(t) || n->deck[y][x]) continue;
     for (int i = 1; i <= 2; i++) {
       if ((x >= i && rock[y+1][x+1-i] == 16) || (x+i < w && rock[y+1][x+1+i] == 16) ||
           (y >= i && rock[y+1-i][x+1] == 16) || (y+i < h && rock[y+1+i][x+1] == 16)) {
@@ -871,37 +878,107 @@ static void NCliffs(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
     if (!ht[y|1][x|1]) continue;
     const int a = ht[y][x], b = ht[y][x+1], c = ht[y+1][x], d = ht[y+1][x+1];
     const int u = x*4, v = y*4;
-    const int light = 128 + (b+d-a-c) + (c+d-a-b)*2;
+    /* A snow cap has a painted light of its own. The short return to
+     * ground level must not turn into a dark triangular patch of snow. */
+    int light = 128;
+    if (!NSnow(tile[y/2][x/2])) light += (b+d-a-c) + (c+d-a-b)*2;
     NFace(n,light,NF(u,v,v+a),NF(u,v+4,v+4+c),NF(u+4,v,v+b),NF(u+4,v+4,v+4+d));
   }
+  /* Adjacent level snow shares the cap's light. The original solver's
+   * contact shade otherwise draws a dark rectangle at the shelf limit. */
+  for (int y = 0; y < h && n->count+1 < N_LIMIT; y++) for (int x = 0; x < w && n->count+1 < N_LIMIT; x++) {
+    if (rock[y+1][x+1] || n->mark[y][x] != 's' || n->deck[y][x]) continue;
+    const int a = x*8, b = y*8;
+    NFace(n,128,NF(a,b,b),NF(a,b+8,b+8),NF(a+8,b,b),NF(a+8,b+8,b+8));
+  }
   n->rocks = cells;
+}
+
+/* The outer pixels of an apex belong to the street, fence or house
+ * behind it. Match the two inner slopes independently of that backdrop. */
+static int NTip(const RelIn *in, int x, int y)
+{
+  return NPatternRect(in,8*x-4,8*y+3,4,5) == 0x222de000u &&
+         NPatternRect(in,8*x,8*y+3,4,5) == 0x800f2526u;
+}
+static int NRidge(const Narshe *n, int x, int y, int half)
+{
+  const int peak = y-half;
+  int span = 0;
+  for (int j = peak-1; j >= 0 && peak-j <= 20; j--) {
+    const uint32_t a = n->pattern[j][x-1], b = n->pattern[j][x];
+    if (n->mark[j][x] == '?' || (a == 0x25263b2cu && b == 0xa06b1b15u) ||
+        (a == 0x2d3365c1u && b == 0x6d781c49u)) return (peak-j)*8;
+    if (a != 0x08ad8b49u && a != 0x1d6a0fc2u && a != 0xcd0ab713u &&
+        b != 0x2d218000u && b != 0x2cc128a1u && b != 0x81360d88u) {
+      /* A pipe or an intersecting roof can interrupt the spine. Only
+       * bridge a short gap if a confirmed apex ends this same run. */
+      if (half == 3 && span >= 16)
+        for (int k = 1; k <= 3 && j >= k; k++)
+          if (n->mark[j-k][x] == '?') return (peak-j+k)*8;
+      break;
+    }
+    span += 8;
+  }
+  return span;
+}
+static void NMark(Narshe *n, int a, int b, int top, int end, char code)
+{
+  for (int y = top < 0 ? 0 : top; y < end && y < n->rows; y++)
+    for (int x = a < 0 ? 0 : a; x < b && x < n->cols; x++)
+      if (n->mark[y][x] != '?') n->mark[y][x] = code;
 }
 
 /* Match architectural motifs in the unoccluded map, never in a frame
  * containing party sprites, snow, dialogue or the animated smoke. */
 static void BuildNarshe(Narshe *n, const RelIn *in)
 {
-  static uint32_t tile[N_ROW][N_COL];
+  uint32_t (*tile)[N_COL] = n->pattern;
   static uint8_t peak[N_ROW][N_COL], gate[N_ROW][N_COL];
   const int w = in->w*2, h = in->h*2;
+  n->cols = n->rows = 0;
   n->snow = n->steps = n->rocks = 0;
   n->barrels = n->boilers = n->walks = n->grates = n->signs = n->flanks = 0;
   n->count = n->gables = n->wings = n->arches = n->stacks = n->paved = 0;
   if ((in->map != 0x13 && in->map != 0x14 && in->map != 0x20) ||
       w < 8 || h < 12 || w > N_COL || h > N_ROW) return;
+  n->cols = w; n->rows = h;
+  memset(n->mark,'.',sizeof n->mark);
   memset(n->deck,0,sizeof n->deck);
   memset(peak,0,sizeof peak);
   memset(gate,0,sizeof gate);
   for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) tile[y][x] = NPatternRect(in,8*x,8*y,8,8);
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    uint32_t t = tile[y][x];
+    if (NSnow(t)) n->mark[y][x] = 's';
+    else if (NRock(t)) n->mark[y][x] = 'c';
+    else if (NStepTile(t)) n->mark[y][x] = 't';
+    else if (NPavement(t)) n->mark[y][x] = 'p';
+    if (x && NTip(in,x,y)) n->mark[y][x] = '?';
+  }
   /* The east building is on snow. Sample both materials before placing
    * any roofs. Each patch is a full 16-pixel repeat in world phase. */
-  for (int y = 0; y+1 < h && !(n->paved && n->snow); y++) for (int x = 0; x+1 < w; x++) {
+  /* The same street pattern has a shadow palette under bridges.
+   * Prefer the exposed version for gaps uncovered by parallax. */
+  int brightest = -1, samples = 0;
+  for (int y = 0; y+1 < h && !(samples >= 32 && n->snow); y++) for (int x = 0; x+1 < w; x++) {
     const uint32_t *r = tile[y]+x, *t = tile[y+1]+x;
-    const int street = !n->paved && r[0] == 0xc9000ae9u && r[1] == 0x15398eddu &&
+    const int street = samples < 32 && r[0] == 0xc9000ae9u && r[1] == 0x15398eddu &&
                        t[0] == 0xa2270322u && t[1] == 0x13dd90f7u;
     const int snow = !n->snow && r[0] == 0xa27e7c46u && r[1] == 0x6f117a22u &&
                      t[0] == 0x3bb8b24au && t[1] == 0x5f185e53u;
     if (!street && !snow) continue;
+    if (street) {
+      int brightness = 0;
+      samples++;
+      for (int j = 1; j < 16; j += 4) for (int i = 1; i < 16; i += 4) {
+        int front;
+        const uint32_t color = ReliefDot(in,x*8+i,y*8+j,&front);
+        brightness += (int)((color&255)+((color>>8)&255)+((color>>16)&255));
+      }
+      if (brightness <= brightest) continue;
+      brightest = brightness;
+    }
     for (int j = 0; j < 16; j++) for (int i = 0; i < 16; i++) {
       int front;
       n->paving[16*snow+((8*y+j)&15)][(8*x+i)&15] = ReliefDot(in,8*x+i,8*y+j,&front);
@@ -915,31 +992,23 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
     if (u[-1] == 0x79e46f2au && u[0] == 0x1b1ed4a7u &&
         v[-1] == 0x01a59d07u && v[0] == 0xc151934fu) peak[y][x] = 2;
     if (x >= 3 && x+3 <= w && u[-1] == 0x4b0c8702u && u[0] == 0x21c262f2u &&
-        v[-2] == 0x01a59d07u && (v[1] == 0xc151934fu ||
-          (x >= 5 && v[-1] == 0x5ad9d6d1u && tile[y+1][x-5] == 0x6fa36347u))) peak[y][x] = 3;
+        ((u[-2] == 0x79e46f2au && u[1] == 0x1b1ed4a7u &&
+          tile[y-3][x-1] == 0xd0bd1a43u && tile[y-3][x] == 0xb20ed5d5u) ||
+         (v[-2] == 0x01a59d07u && (v[1] == 0xc151934fu ||
+          (x >= 5 && v[-1] == 0x5ad9d6d1u && tile[y+1][x-5] == 0x6fa36347u))))) peak[y][x] = 3;
   }
   for (int y = 5; y+6 <= h; y++) {
     for (int x = 2; x+12 <= w; x++)
       if (peak[y][x] == 2 && peak[y][x+10] == 2 &&
           tile[y][x+3] == 0xa4fd9c4bu && tile[y][x+6] == 0xa4fd9c4bu) {
         gate[y][x] = gate[y][x+10] = 1;
+        NMark(n,x+2,x+8,y-4,y+1,'w');
+        NMark(n,x+2,x+8,y+1,y+6,'a');
         NArch(n,(x+2)*8,y*8);
       }
     for (int x = 2; x+2 <= w; x++) if (peak[y][x]) {
       const int half = peak[y][x];
-      int span = 0;
-      for (int j = y-half-1; j >= 0 && span < 96; j--) {
-        const uint32_t a = tile[j][x-1], b = tile[j][x];
-        /* The pointed final row has a different pattern from the middle
-         * of the ridge. Include it in both the roof and its ground mask. */
-        if ((a == 0x25263b2cu && b == 0xa06b1b15u) ||
-            (a == 0x2d3365c1u && b == 0x6d781c49u) ||
-            (a == 0xea186187u && b == 0x9caf118cu) ||
-            (a == 0xd23a8108u && b == 0x5d6d919au)) { span += 8; break; }
-        if (a != 0x08ad8b49u && a != 0x1d6a0fc2u && a != 0xcd0ab713u &&
-            b != 0x2d218000u && b != 0x2cc128a1u && b != 0x81360d88u) break;
-        span += 8;
-      }
+      int span = NRidge(n,x,y,half);
       /* The matched gate towers share a 48-pixel ridge even when a
        * chimney effect masks the upper half of one in the field page. */
       if (gate[y][x] && span < 48) span = 48;
@@ -950,6 +1019,13 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
       const int inn = half == 3 && y+8 <= h &&
         tile[y+4][x-3] == 0x5341e66fu && tile[y+4][x-2] == 0x40b41697u;
       const int height = inn ? 64 : gate[y][x] ? 48 : 40;
+      const int top = y-half-span/8;
+      NMark(n,x-half-2*flank,x+half,y,y+height/8,'b');
+      for (int i = -half; i < half; i++) {
+        const int rise = i < 0 ? -i-1 : i;
+        NMark(n,x+i,x+i+1,top+rise,y,'r');
+      }
+      n->mark[top][x] = 'R';
       NGable(n,x*8,y*8,half*8,height,span,flank);
       if (inn) NSign(n,x*8-24,y*8+32,y*8+height);
     }
@@ -975,6 +1051,9 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
       /* A cropped half bay at a cliff still belongs to the same roof. */
       const int end = x < w && (tile[y-1][x] == 0xaa9cc483u || tile[y-1][x] == 0x77309929u ||
                        tile[y-1][x] == 0xa46c938eu) ? x+1 : x;
+      const int seam = y-span/8;
+      NMark(n,begin,end,seam,y,'w');
+      NMark(n,begin,end,y,y+4,'b');
       NWing(n,begin*8,end*8,y*8,span);
       if (span == 32 && end < w && tile[y-4][end] == 0x03cc0a24u &&
           tile[y-3][end] == 0xa23a5ebfu) NCliffEnd(n,end*8,y*8);
@@ -983,11 +1062,70 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
             tile[y-3][k] == 0xa5b6b1e5u && tile[y-3][k+1] == 0x3f907dadu) NStack(n,k*8+8,y*8);
     }
   }
+  /* Six-bay connector with a narrow fascia and a recessed opening.
+   * Leave the original passage below the two courses of masonry open. */
+  for (int y = 5; y+2 <= h; y++) for (int x = 0; x+6 <= w; x++) {
+    if (tile[y-1][x] != 0x435a3c07u || tile[y-1][x+5] != 0x435a3c07u) continue;
+    int bands = 0;
+    for (int k = x+1; k < x+5; k++)
+      bands += tile[y-1][k] == 0xa4fd9c4bu && tile[y-5][k] == 0x0e1f4ab1u;
+    if (bands != 4) continue;
+    const int a = 8*x, e = 8*y, z = e+24;
+    NMark(n,x,x+6,y-5,y,'w');
+    NMark(n,x,x+6,y,y+2,'b');
+    NBed(n,a,a+48,e-40,e-40,e+16);
+    NRoof(n,a,a+48,e,z,40);
+    NFront(n,a,a+48,e,e+16,z,124);
+    n->wings++;
+  }
+  /* Some north-facing ridges disappear into the back of a lower
+   * cross wing. Their front gable is hidden. Stop at the joining roof
+   * and leave the existing wall, chimney and road below it alone. */
+  for (int y = 0; y+4 < h; y++) for (int x = 3; x+3 <= w; x++) {
+    if (n->mark[y][x] != '?') continue;
+    for (int j = y+4; j < h && j <= y+10; j++) {
+      if (tile[j][x-1] != 0xcd0ab713u || tile[j][x] != 0x81360d88u ||
+          j+1 >= h || n->mark[j+1][x] != 'w') continue;
+      const int mid = x*8, e = (j+1)*8, back = y*8, z = e+32;
+      /* The bottom edge follows the cross wing instead of a second
+       * peaked facade. Pin all three corners to that intersection. */
+      for (int side = -1; side <= 1; side += 2) {
+        int edge = mid+side*24;
+        NBed(n,side<0?edge:mid,side<0?mid:edge,side<0?back+22:back-2,side<0?back-2:back+22,e);
+        NFace(n,side<0?148:108,NF(mid,back,back+56),NF(mid,e,z+24),
+              NF(edge,back+24,back+56),NF(edge,e,z));
+      }
+      NMark(n,x-3,x+3,y+2,j+1,'r');
+      n->mark[y][x] = 'R';
+      n->gables++;
+      break;
+    }
+  }
   NStreet(n,in,tile,w,h);
   NSteps(n,tile,w,h);
   NCliffs(n,tile,w,h);
   /* Fall back to the uninterrupted page instead of a partial solid. */
   if (n->count == N_LIMIT) n->count = 0;
+}
+/* An optional whole-map report. Only tile pattern IDs and annotation
+ * codes leave the renderer. No ROM bytes, texture pixels or actor data. */
+static int NReport(FILE *out, const Narshe *n, int map)
+{
+  if (!n->cols || !n->rows) return 0;
+  fprintf(out,"{\"format\":\"narshe-1\",\"map\":%d,\"width\":%d,\"height\":%d,\n",map,n->cols,n->rows);
+  fprintf(out,"\"gables\":%d,\"wings\":%d,\"arches\":%d,\"stacks\":%d,\"steps\":%d,\"rocks\":%d,\"faces\":%d,\n",
+          n->gables,n->wings,n->arches,n->stacks,n->steps,n->rocks,n->count);
+  fputs("\"marks\":[\n",out);
+  for (int y = 0; y < n->rows; y++)
+    fprintf(out,"\"%.*s\"%s\n",n->cols,n->mark[y],y+1<n->rows ? "," : "");
+  fputs("],\"tiles\":[\n",out);
+  for (int y = 0; y < n->rows; y++) {
+    fputc('"',out);
+    for (int x = 0; x < n->cols; x++) fprintf(out,"%08x",(unsigned)n->pattern[y][x]);
+    fprintf(out,"\"%s\n",y+1<n->rows ? "," : "");
+  }
+  fputs("]}\n",out);
+  return !ferror(out);
 }
 #endif
 
@@ -1176,10 +1314,34 @@ static float FieldHeight(float x, float y)                 /* of the ground draw
 }
 
 /* After each game frame. Returns 1 while on such a map. */
+#ifdef _WIN32
+static int s_reentry;
+static unsigned s_reentry_start;
+static int FieldCurtain(void)
+{
+  /* Bail out quickly on a skipped capture or unsupported transition. */
+  if (!s_reentry || s_frame-s_reentry_start > 5 || !s_in_field) {
+    s_reentry = 0;
+    return 0;
+  }
+  s_fl.hide = 1;
+  return 1;
+}
+#endif
 static int FieldFrame(void)
 {
   const int in = s_fld_on && !s_fld_failed && SnesOpenGLScene && QolVoxelAvailable() && !QolWidescreenEnabled() && InField();
   if (!in) { s_fc.thrift = s_fc.redraw = s_fc.seen = s_fl.valid = s_fl.tick = 0; return 0; }
+#ifdef _WIN32
+  if (s_stage_return) {
+    s_stage_return = 0;
+    s_reentry = s_frame-s_stage_last <= 120 && s_rel_map == (R16(F_MAP)&0x1ff) &&
+                s_town.count && s_models_default && s_surface_default && s_straight_default;
+    s_reentry_start = s_frame;
+    s_fc.seen = s_fl.valid = 0;
+    s_fl.tick = 0;
+  }
+#endif
   PpuLineLayersHook = FieldLine;
   PpuLineWantedHook = FieldWants;
   s_fl.tick++;
@@ -1263,6 +1425,36 @@ static int FieldScroll(int a, int reg)                     /* the game's own num
   return v + (int8_t)(reg - v);
 }
 /* Before showing. */
+#ifdef _WIN32
+static void FieldReport(const uint8_t *keys)
+{
+  static int held;
+  int down = keys && keys[SDL_SCANCODE_M] && (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) && SDL_GetKeyboardFocus();
+  if (!down) { held = 0; return; }
+  if (held || !s_town.cols || s_rel_map != s_fl.map || !s_fc.lit || s_rel_thread) return;
+  held = 1;
+  char path[1100];
+  QolIniPath(path,1024);
+  char *leaf = strrchr(path,'\\');
+  leaf = leaf ? leaf+1 : path;
+  snprintf(leaf,64,"Narshe-Map-%03d.json",s_rel_map);
+  FILE *out = fopen(path,"wb");
+  int ok = out && NReport(out,&s_town,s_rel_map);
+  if (out && fclose(out)) ok = 0;
+  fprintf(stderr,"[narshe] %s %s\n",ok ? "Wrote" : "Could not write",path);
+}
+/* The paper layer includes overscan below a bottom dialogue box.
+ * Rows 215 and 216 can carry stale map/animation pixels. Only remove
+ * that tail when an actual lower panel spans the onscreen area. */
+static void FieldTrimPanel(void)
+{
+  if (!s_fc.flat[212] || !s_fc.flat[200] || !s_fc.flat[184]) return;
+  int opaque = 0;
+  for (int x = 12; x < 244; x++)
+    opaque += (s_fc.ui[212][x] >> 24) != 0 && (s_fc.ui[200][x] >> 24) != 0;
+  if (opaque >= 212) memset(s_fc.ui[215],0,9*sizeof s_fc.ui[0]);
+}
+#endif
 static int FieldReady(void)
 {
 #ifdef _WIN32
@@ -1270,6 +1462,11 @@ static int FieldReady(void)
    * with the source frame, without touching settings or restarting the map. */
   const uint8_t *keys = snesrecomp_sdl_get_keyboard_state();
   if (keys && keys[SDL_SCANCODE_END] && SDL_GetKeyboardFocus()) return 0;
+#endif
+#ifdef _WIN32
+  if (s_bat.tick) return 0;  /* do not replay the last field inside the battle */
+  if (s_reentry && (!s_fc.seen || !s_fl.tick || !s_fc.lit ||
+      !Ram()[F_SIZE] || !Ram()[F_SIZE+1])) return FieldCurtain();
 #endif
   if (!s_fl.tick || !s_fc.seen) return s_fl.valid && s_fl.tick - s_fl.last < 8;
   s_fl.last = s_fl.tick;
@@ -1279,6 +1476,10 @@ static int FieldReady(void)
   if (!Ram()[F_SIZE] || !Ram()[F_SIZE + 1]) return 0;
   int plain = 0;
   for (int y = 0; y < 224; y += 8) plain += s_fc.mode[y] == 1;
+#ifdef _WIN32
+  if (s_reentry && plain < 20) return FieldCurtain();
+  s_reentry = 0;
+#endif
   if (plain < 20) return 0;
   s_fl.map = R16(F_MAP) & 0x1FF;
   s_fl.lit = s_fc.lit / 15.0f;
@@ -1295,6 +1496,11 @@ static int FieldReady(void)
   if (s_fc.lit && !s_fl.hide) FieldPage();
   else if (!s_fc.lit) s_fl.gain[0] = s_fl.gain[1] = s_fl.gain[2] = 0;       /* dark in the old screen: dark around it */
   if (s_rel.keep) return 0;
+#ifdef _WIN32
+  s_narshe_origin = s_fl.map == 0x13 || s_fl.map == 0x14 || s_fl.map == 0x20;
+  FieldTrimPanel();
+  FieldReport(keys);
+#endif
   s_fl.valid = 1;
   s_fl.frame++;
   return 1;
@@ -1373,14 +1579,15 @@ static const char kPageF[] = GLSL_FLD(
     /* Use a single composite at each pixel. Blend to the native image over
      * a short overlap, and fade before offscreen tile data can wrap around. */
     bool window = (cfg.y & 64) != 0;
+    bool live = uBuildings != 0 && (cfg.y & 128) != 0 && inside > 0. && !window;
     float overlap = max(cfg.y != 0 ? 8. : 1., 1. + 22. * (1. - uGain.a));
-    if (cfg.y != 0 && (inside < overlap || window) && inside > -32.) {
+    if (!live && cfg.y != 0 && (inside < overlap || window) && inside > -32.) {
       c = mix(c, effect(s, row, cfg, c), 1. - smoothstep(12., 32., -inside));
       if (!stands) g = c;
     }
     if (inside > 0.) {
       vec4 v = texelFetch(uFull, s, 0); int who = int(v.a * 255. + .5);
-      float soft = smoothstep(0., overlap, inside);
+      float soft = live ? 1. : smoothstep(0., overlap, inside);
       if (who != 255 && who != 0 && uRedraw != 0) { v = texelFetch(uBg, s, 0); who = 255; }
       if (who == 253) { v = vec4(top != 0 ? rgb(top) : rgb(0), 1.); who = 255; }
       if (who == 255) { c = mix(c, window ? effect(s, row, cfg, v.rgb) : v.rgb, soft); if (!stands) g = c; }
@@ -1389,10 +1596,10 @@ static const char kPageF[] = GLSL_FLD(
      * signed colour change on a shared plane across roof/sky boundaries.
      * This also prevents the side-wall UVs from repeating the smoke. */
     if (uBuildings != 0) {
-      bool steam = cfg.y != 0 && inside > -32. && any(notEqual(effect(s, row, cfg, stone), stone));
+      bool steam = !live && cfg.y != 0 && inside > -32. && any(notEqual(effect(s, row, cfg, stone), stone));
       /* Trust the same frame that supplied the colour. Reserve the
        * tile decoder for the outer margin and areas behind text. */
-      if ((cfg.y & 128) != 0 && inside >= overlap && !window)
+      if (live)
         steam = texelFetch(uBg, s, 0).a < .5;
       u = vec4(steam ? (128. + 127. * (c - stone)) / 255. : vec3(128./255.), steam ? 1. : 0.);
       if (steam) c = stone;
@@ -1414,6 +1621,7 @@ static const char kGroundF[] = GLSL_FLD(
   in vec2 t; in float l; flat in float id; out vec4 o; uniform sampler2D uTop; uniform sampler2D uLow; uniform sampler2D uDots; uniform vec2 uOrg; uniform vec3 uSize;
   uniform float uBevel; uniform int uStraight; uniform vec4 uFieldView;
   uniform sampler2D uPaving; uniform vec3 uTint; uniform sampler2D uLastFx;
+  uniform ivec2 uHistoryShift;
   vec3 plume(ivec2 at) {
     vec4 ink = texelFetch(uLow, at, 0);
     vec4 above = texelFetch(uLow, at - ivec2(0,1), 0);
@@ -1422,8 +1630,10 @@ static const char kGroundF[] = GLSL_FLD(
      * history frame damps a flashing row without leaving a long trail. */
     vec3 value = ink.rgb;
     bool rim = below.a < .5 && (ink.a > .5 || above.a > .5);
-    if (uFieldView.w > 1.) {
-      vec4 old = texelFetch(uLastFx, at, 0);
+    ivec2 prior = at + uHistoryShift;
+    if (uFieldView.w > 1. && all(greaterThanEqual(prior,ivec2(0))) &&
+        all(lessThan(prior,textureSize(uLastFx,0)))) {
+      vec4 old = texelFetch(uLastFx, prior, 0);
       if (rim || (ink.a < .5 && below.a < .5 && old.a > .5))
         value = mix(value,old.rgb,.38);
     }
@@ -1793,19 +2003,22 @@ static int FieldScene(int dw, int dh, int w, int h)
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_CULL_FACE);
   glBindFramebuffer(GL_FRAMEBUFFER, s_fld_fb);
-  int history = 0;
+  int history = 0, shift_x = 0, shift_y = 0;
 #ifdef _WIN32
   /* Swap only the effect attachment. Never accumulate the filtered
-   * output. Moving the camera, fading, or switching modes resets it. */
+   * output. Reproject the previous sample by the map scroll, but
+   * reset it on large jumps, fades, mode switches and field re-entry. */
   static int last_map = -1, last_x, last_y, last_frame, last_lit;
+  static unsigned last_tick;
   if (s_buildings && s_has_fx && s_town.stacks && s_fc.lit > 0) {
-    history = !s_fl.fresh && last_map == s_fl.map && last_frame+1 == s_fl.frame &&
-              last_x == s_fl.x && last_y == s_fl.y && last_lit == s_fc.lit;
+    shift_x = s_fl.x-last_x; shift_y = s_fl.y-last_y;
+    history = !s_fl.fresh && s_frame-last_tick == 1 && last_map == s_fl.map && last_frame+1 == s_fl.frame &&
+              abs(shift_x) <= 4 && abs(shift_y) <= 4 && last_lit == s_fc.lit;
     GLuint old = s_fld_page[1];
     s_fld_page[1] = s_fld_last_fx;
     s_fld_last_fx = old;
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, s_fld_page[1], 0);
-    last_map = s_fl.map; last_frame = s_fl.frame;
+    last_map = s_fl.map; last_frame = s_fl.frame; last_tick = s_frame;
     last_x = s_fl.x; last_y = s_fl.y; last_lit = s_fc.lit;
   } else last_map = -1;
 #endif
@@ -1867,6 +2080,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glUseProgram(s_fld_prog[F_GROUND]);
   glUniform1i(FU(F_GROUND, "uStraight"), s_buildings ? 2 : s_straight);
   glUniform4f(FU(F_GROUND, "uFieldView"), (float)w, (float)h, lens, (float)(s_has_fx + history));
+  glUniform2i(FU(F_GROUND, "uHistoryShift"), shift_x, shift_y);
   glUniform1f(FU(F_GROUND, "uBevel"), (float)s_fld_bevel);
   glUniformMatrix4fv(FU(F_GROUND, "uVP"), 1, GL_FALSE, vp.m);
   Bind(0, s_fld_page[0]); glUniform1i(FU(F_GROUND, "uTop"), 0);
