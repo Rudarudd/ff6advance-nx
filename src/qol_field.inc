@@ -344,6 +344,249 @@ static int FieldRock(int set)
 }
 /* Vector, its factories, Kefka's tower, the opera: floors level, everything else low and straight. */
 static int FieldBuilt(int set) { return 0x3089204000ull >> set & 1; }   /* 14 21 24 27 31 36 37 */
+/* Narshe exteriors. Positions are in map pixels, with H and Z scaled by
+ * sqrt(2) at draw time. A point at height H and depth Z paints row Z-H in
+ * the source view. The front, roof and returns share actual XYZ corners.
+ * UVs address the live page, never an exported atlas. */
+static int s_buildings;
+#ifdef _WIN32
+enum { N_LIMIT = 4096, N_COL = REL_W*2, N_ROW = REL_H*2 };
+typedef struct {
+  int count, gables, wings, arches, stacks, paved;
+  uint32_t paving[16][16];
+  RelV face[N_LIMIT][4];
+} Narshe;
+static Narshe s_town, s_town_next;
+static int s_models_default = 1;
+static GLuint s_fld_paving;
+
+/* Use equality of adjacent pixels instead of palette indices or map tile
+ * numbers. Palette swaps, relocated tiles and changes in brightness can
+ * preserve these signatures. Two or more landmarks must agree. */
+static uint32_t NPattern(const RelIn *in, int x, int y)
+{
+  uint32_t sig = 2166136261u, above[8] = {0}, left = 0;
+  for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) {
+    int front;
+    const uint32_t dot = ReliefDot(in, x*8+i, y*8+j, &front);
+    const unsigned edge = (i && dot == left) | ((j && dot == above[i]) << 1);
+    sig = (sig ^ edge) * 16777619u;
+    above[i] = left = dot;
+  }
+  return sig;
+}
+static RelV NP(int x, int h, int z, int u, int v)
+{
+  return (RelV){{(int16_t)(8*x), (int16_t)(8*h), (int16_t)(8*z)},
+                {(int16_t)(8*u), (int16_t)(8*v)}, 128, 0};
+}
+static RelV NF(int x, int y, int z) { return NP(x, z-y, z, x, y); }
+static void NFace(Narshe *n, int light, RelV a, RelV b, RelV c, RelV d)
+{
+  if (n->count >= N_LIMIT) return;
+  RelV *v = n->face[n->count++];
+  v[0] = a; v[1] = b; v[2] = c; v[3] = d;
+  for (int i = 0; i < 4; i++) v[i].light = (uint8_t)light;
+}
+static void NFront(Narshe *n, int a, int b, int top, int bottom, int z, int light)
+{
+  NFace(n, light, NF(a,top,z), NF(a,bottom,z), NF(b,top,z), NF(b,bottom,z));
+}
+/* Reuse the edge bays of the facade on the unpainted sides. Break at
+ * masonry-sized intervals so a single column never stretches a whole wall. */
+static void NWalls(Narshe *n, int a, int b, int e, int z, int back)
+{
+  NFront(n, a,b,e,e+3,z,96);
+  NFront(n, a,b,e+3,z,z,124);
+  for (int side = 0; side < 2; side++) {
+    const int x = side ? b : a, dir = side ? -1 : 1;
+    for (int f = z; f > back; f -= 16) {
+      const int r = f-16 > back ? f-16 : back, u = x + dir*(f-r);
+      NFace(n, side ? 77 : 99, NP(x,z-e,f,x,e), NP(x,0,f,x,z),
+            NP(x,z-e,r,u,e), NP(x,0,r,u,z));
+    }
+  }
+  NFace(n, 80, NP(a,z-e,back,a,e), NP(a,0,back,a,z),
+        NP(b,z-e,back,b,e), NP(b,0,back,b,z));
+}
+/* Cover just the old painted footprint. The new solid can move against
+ * this bed of local street tiles without uncovering a second ridge. */
+static void NBed(Narshe *n, int a, int b, int left, int right, int z)
+{
+  if (!n->paved || n->count >= N_LIMIT) return;
+  NFace(n,99, NF(a,left,left),NF(a,z,z),NF(b,right,right),NF(b,z,z));
+  RelV *v = n->face[n->count-1];
+  for (int i = 0; i < 4; i++) {
+    v[i].id = 253;
+    v[i].p[1]++; v[i].p[2]++;  /* avoid a coplanar depth tie */
+  }
+}
+/* Shallow falloff immediately below the foundation, following its base. */
+static void NShadow(Narshe *n, int a, int b, int z)
+{
+  if (n->count >= N_LIMIT) return;
+  NFace(n,83,NF(a,z,z),NF(a+3,z+5,z+5),NF(b,z,z),NF(b+3,z+5,z+5));
+  RelV *v = n->face[n->count-1];
+  for (int i = 0; i < 4; i++) {
+    if (i & 1) v[i].light = 128;
+    v[i].p[1]++; v[i].p[2]++;
+  }
+}
+/* Cross gables have a north/south ridge. The end triangles sit in the
+ * facade plane. Their two slopes share the ridge along its full length. */
+static void NGable(Narshe *n, int mid, int e, int half, int height, int depth)
+{
+  const int a = mid-half, b = mid+half, z = e+height, back = z-depth;
+  const int peak = e-half;
+  NBed(n,a,mid,e-depth-1,peak-depth-1,z);
+  NBed(n,mid,b,peak-depth-1,e-depth-1,z);
+  NShadow(n,a,b,z);
+  NWalls(n,a,b,e,z,back);
+  const RelV l = NF(a,e,z), r = NF(b,e,z), p = NF(mid,peak,z);
+  const RelV lb = NF(a,e-depth,back), rb = NF(b,e-depth,back), pb = NF(mid,peak-depth,back);
+  NFace(n,125, l,p,r,r);
+  NFace(n,148, lb,l,pb,p);
+  NFace(n,108, pb,p,rb,r);
+  NFace(n,82, NP(a,height,back,a,e),NP(mid,height+half,back,mid,peak),
+        NP(b,height,back,b,e),NP(b,height,back,b,e));
+  n->gables++;
+}
+/* East/west ridge. A second pitch closes the roof behind the ridge and
+ * the triangular ends close the gap above the return walls. */
+static void NRoof(Narshe *n, int a, int b, int e, int z, int span)
+{
+  const int rise = span/3, ridge = z-span+rise, back = z-span;
+  NFace(n,140, NF(a,e-span,ridge), NF(a,e,z), NF(b,e-span,ridge), NF(b,e,z));
+  NFace(n,94, NP(a,z-e,back,a,e), NF(a,e-span,ridge), NP(b,z-e,back,b,e), NF(b,e-span,ridge));
+  for (int side = 0; side < 2; side++) {
+    const int x = side ? b : a, u = x + (side ? -12 : 12);
+    RelV peak = NP(x,z-e+rise,ridge,(x+u)/2,e);
+    NFace(n,side ? 80 : 105, NP(x,z-e,back,u,e+8),peak,NP(x,z-e,z,x,e+8),peak);
+  }
+}
+static void NWing(Narshe *n, int a, int b, int e, int span)
+{
+  const int z = e+32;
+  NBed(n,a,b,e-span,e-span,z);
+  NShadow(n,a,b,z);
+  NWalls(n,a,b,e,z,z-span);
+  NRoof(n,a,b,e,z,span);
+  n->wings++;
+}
+/* The span between the two gatehouses has a real opening. The wall
+ * follows a segmented arch with a vaulted underside and a clear floor. */
+static void NArch(Narshe *n, int a, int e)
+{
+  const int z = e+48, rear = z-16;
+  const int edge[7] = {0,4,12,24,36,44,48}, rise[7] = {0,9,15,17,15,9,0};
+  NBed(n,a,a+48,e-32,e-32,e+31);
+  NRoof(n,a,a+48,e+8,z,40);
+  for (int i = 0; i < 6; i++) {
+    const int l = a+edge[i], r = a+edge[i+1], h = rise[i], k = rise[i+1];
+    NFace(n,123, NF(l,e+8,z), NF(l,z-h,z), NF(r,e+8,z), NF(r,z-k,z));
+    NFace(n,72, NF(l,z-h,z), NP(l,h,rear,l,z-h-6), NF(r,z-k,z), NP(r,k,rear,r,z-k-6));
+    NFace(n,80, NP(l,40,rear,l,e+8), NP(l,h,rear,l,z-h), NP(r,40,rear,r,e+8), NP(r,k,rear,r,z-k));
+  }
+  n->arches++;
+}
+/* A short, capped chimney, embedded in the slope. */
+static void NStack(Narshe *n, int mid, int e)
+{
+  const int z = e+19, a = mid-5, b = mid+5, top = e-39, base = e-18;
+  NFront(n,a,b,top+2,base,z,135);
+  NFace(n,150, NP(a,z-top-2,z-3,a,top), NF(a,top+2,z), NP(b,z-top-2,z-3,b,top), NF(b,top+2,z));
+  for (int i = 0; i < 2; i++) {
+    const int x = i ? b : a, u = x + (i ? -4 : 4);
+    NFace(n,i ? 78 : 109, NF(x,top+2,z),NF(x,base,z),
+          NP(x,z-top-2,z-3,u,top+2),NP(x,z-base,z-3,u,base));
+  }
+  NFace(n,90, NP(a,z-top-2,z-3,a,top+2),NP(a,z-base,z-3,a,base),
+        NP(b,z-top-2,z-3,b,top+2),NP(b,z-base,z-3,b,base));
+  n->stacks++;
+}
+/* Match architectural motifs in the unoccluded map, never in a frame
+ * containing party sprites, snow, dialogue or the animated smoke. */
+static void BuildNarshe(Narshe *n, const RelIn *in)
+{
+  static uint32_t tile[N_ROW][N_COL];
+  static uint8_t peak[N_ROW][N_COL], gate[N_ROW][N_COL];
+  const int w = in->w*2, h = in->h*2;
+  n->count = n->gables = n->wings = n->arches = n->stacks = n->paved = 0;
+  if ((in->map != 0x13 && in->map != 0x14 && in->map != 0x20) ||
+      w < 8 || h < 12 || w > N_COL || h > N_ROW) return;
+  memset(peak,0,sizeof peak);
+  memset(gate,0,sizeof gate);
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) tile[y][x] = NPattern(in,x,y);
+  /* Select a complete 16-pixel repeat of unobstructed road. */
+  for (int y = 0; y+1 < h && !n->paved; y++) for (int x = 0; x+1 < w; x++) {
+    if (tile[y][x] != 0xc9000ae9u || tile[y][x+1] != 0x15398eddu ||
+        tile[y+1][x] != 0xa2270322u || tile[y+1][x+1] != 0x13dd90f7u) continue;
+    for (int j = 0; j < 16; j++) for (int i = 0; i < 16; i++) {
+      int front;
+      n->paving[j][i] = ReliefDot(in,8*x+i,8*y+j,&front);
+    }
+    n->paved = 1;
+    break;
+  }
+  /* Each key is a ridge or trim at a known offset from the eaves. */
+  for (int y = 5; y+6 <= h; y++) for (int x = 2; x+2 <= w; x++) {
+    const uint32_t *u = tile[y-2]+x, *v = tile[y-1]+x;
+    if (u[-1] == 0x79e46f2au && u[0] == 0x1b1ed4a7u &&
+        v[-1] == 0x01a59d07u && v[0] == 0xc151934fu) peak[y][x] = 2;
+    if (x >= 3 && x+3 <= w && u[-1] == 0x4b0c8702u && u[0] == 0x21c262f2u &&
+        v[-2] == 0x01a59d07u && v[1] == 0xc151934fu) peak[y][x] = 3;
+  }
+  for (int y = 5; y+6 <= h; y++) {
+    for (int x = 2; x+12 <= w; x++)
+      if (peak[y][x] == 2 && peak[y][x+10] == 2 &&
+          tile[y][x+3] == 0xa4fd9c4bu && tile[y][x+6] == 0xa4fd9c4bu) {
+        gate[y][x] = gate[y][x+10] = 1;
+        NArch(n,(x+2)*8,y*8);
+      }
+    for (int x = 2; x+2 <= w; x++) if (peak[y][x]) {
+      const int half = peak[y][x];
+      int span = 0;
+      for (int j = y-half-1; j >= 0 && span < 96; j--) {
+        const uint32_t a = tile[j][x-1], b = tile[j][x];
+        if (a == 0x25263b2cu && b == 0xa06b1b15u) { span += 8; break; }
+        if (a != 0x08ad8b49u && a != 0x1d6a0fc2u && a != 0xcd0ab713u &&
+            b != 0x2d218000u && b != 0x9b6638a2u && b != 0x81360d88u) break;
+        span += 8;
+      }
+      if (span < 16) span = 16;
+      if (span > (y-half)*8) span = (y-half)*8;
+      NGable(n,x*8,y*8,half*8,gate[y][x] ? 48 : 40,span);
+    }
+    /* Merge continuous eaves into one wing, independent of tile seams. */
+    for (int x = 0; x+1 < w;) {
+      int begin = x;
+      while (x+1 < w && tile[y-1][x] == 0xa46c938eu && tile[y-1][x+1] == 0xd59386d9u &&
+             tile[y-2][x] == 0xdbe1c3bau && tile[y-2][x+1] == 0x62f98832u) x += 2;
+      if (begin == x) { x++; continue; }
+      /* A strip of ordinary shingles is also used above the arch. It
+       * belongs to the connecting roof, never a wall across the street. */
+      int bridge = 0;
+      for (int k = begin-7; k <= begin-2; k++)
+        if (k >= 0 && k+10 < w && gate[y][k] && gate[y][k+10]) bridge = 1;
+      if (bridge) continue;
+      if (begin >= 2 && tile[y-1][begin-2] == 0x0b61dc45u && tile[y-1][begin-1] == 0xd6ba034fu) begin -= 2;
+      int span = 32;
+      for (int k = begin; k < x; k++) {
+        if (tile[y-3][k] == 0x0e1f4ab1u) { span = 24; break; }
+        if (tile[y-4][k] == 0x0e1f4ab1u) break;
+        if (tile[y-5][k] == 0x0e1f4ab1u) { span = 40; break; }
+      }
+      NWing(n,begin*8,x*8,y*8,span);
+      for (int k = begin; k+1 < x; k++)
+        if (tile[y-4][k] == 0x4294a6d1u && tile[y-4][k+1] == 0x8f9d58edu &&
+            tile[y-3][k] == 0xa5b6b1e5u && tile[y-3][k+1] == 0x3f907dadu) NStack(n,k*8+8,y*8);
+    }
+  }
+  /* Fall back to the uninterrupted page instead of a partial solid. */
+  if (n->count == N_LIMIT) n->count = 0;
+}
+#endif
+
 static int SDLCALL ReliefWork(void *p)
 {
 #ifdef __SWITCH__
@@ -361,6 +604,9 @@ static int SDLCALL ReliefWork(void *p)
   ReliefLook(r, &s_look_next);
   ReliefSolve(r);
   ReliefObjects(r, &s_look_next);
+#ifdef _WIN32
+  BuildNarshe(&s_town_next, &s_look_next);
+#endif
   fprintf(stderr, "[voxel] field %d ready in %u ms: %d quads%s\n", s_look_next.map, (unsigned)(SDL_GetTicks() - t0), r->quads, r->lost ? ", some lost" : "");
   SDL_AtomicSet(&s_rel_done, 1);
   return 0;
@@ -373,6 +619,13 @@ static void ReliefTake(void)
   s_rel = s_rel_next;
   s_rel_next.v = old;
   s_rel_map = s_look_next.map;
+#ifdef _WIN32
+  /* Publish the model with the map that supplied its UVs. */
+  s_town = s_town_next;
+  if (s_rel_map == 0x13 || s_rel_map == 0x14 || s_rel_map == 0x20)
+    fprintf(stderr, "[narshe] map %d: %d gables, %d wings, %d arches, %d chimneys, %d faces\n",
+            s_rel_map, s_town.gables, s_town.wings, s_town.arches, s_town.stacks, s_town.count);
+#endif
   s_rel_new = 1;
 }
 static void FieldRelief(void)
@@ -649,7 +902,7 @@ static const char kPageF[] = GLSL_FLD(
   uniform float uBacking;
   uniform sampler2D uFull; uniform sampler2D uBg; uniform usampler2D uWord; uniform usampler2D uVram; uniform sampler2D uRgb;
   uniform sampler2D uDots; uniform sampler2D uRoom; uniform usampler2D uUnder;
-  uniform usampler2D uFx; uniform float uFxLight;
+  uniform usampler2D uFx; uniform float uFxLight; uniform int uBuildings;
   uniform ivec2 uOrg; uniform ivec2 uWin; uniform ivec2 uFar; uniform ivec4 uSize; uniform ivec4 uChars; uniform vec4 uGain; uniform vec3 uBack; uniform int uRedraw;
   int dot4(int e, int chars, ivec2 p) {
     if ((e & 0x4000) != 0) p.x = 7 - p.x;
@@ -702,6 +955,7 @@ static const char kPageF[] = GLSL_FLD(
     float far = clamp(-inside / 100., 0., 1.);
     vec3 k = uGain.rgb * mix(1. - smoothstep(0., .16, far), 1., uGain.a);
     c *= k; g *= k;
+    vec3 stone = c;
     ivec2 s = m - uWin;
     int row = int(gl_FragCoord.y);
     ivec2 cfg = ivec2(0);
@@ -721,7 +975,15 @@ static const char kPageF[] = GLSL_FLD(
       if (who == 253) { v = vec4(top != 0 ? rgb(top) : rgb(0), 1.); who = 255; }
       if (who == 255) { c = mix(c, window ? effect(s, row, cfg, v.rgb) : v.rgb, soft); if (!stands) g = c; }
     }
-    o = vec4(c, 1.); u = vec4(g, 1.);
+    /* On the solid map the second attachment is free. Carry the native
+     * signed colour change on a shared plane across roof/sky boundaries.
+     * This also prevents the side-wall UVs from repeating the smoke. */
+    if (uBuildings != 0) {
+      bool steam = cfg.y != 0 && inside > -32. && any(notEqual(effect(s, row, cfg, stone), stone));
+      u = vec4(steam ? .5 + .5 * (c - stone) : vec3(.5), 1.);
+      if (steam) c = stone;
+    } else u = vec4(g, 1.);
+    o = vec4(c, 1.);
   });
 static const char kGroundV[] = GLSL(
   layout(location = 0) in vec3 aP; layout(location = 1) in vec2 aT; layout(location = 2) in vec2 aL; uniform mat4 uVP; uniform vec4 uOff; out vec2 t; out float l; flat out float id;
@@ -736,7 +998,8 @@ static const char kGroundV[] = GLSL(
   });
 static const char kGroundF[] = GLSL_FLD(
   in vec2 t; in float l; flat in float id; out vec4 o; uniform sampler2D uTop; uniform sampler2D uLow; uniform sampler2D uDots; uniform vec2 uOrg; uniform vec3 uSize;
-  uniform float uBevel; uniform int uStraight;
+  uniform float uBevel; uniform int uStraight; uniform vec4 uFieldView;
+  uniform sampler2D uPaving; uniform vec3 uTint;
   float contact(ivec2 p) {
     vec2 mark = texelFetch(uDots, p & (ivec2(uSize.xy) - 1), 0).rg;
     return mark.r == 0. ? mark.g : 1.;
@@ -757,6 +1020,13 @@ static const char kGroundF[] = GLSL_FLD(
         shade = (1. + (l - 1.) * .80) * mix(1., shadeAt, .72);
       }
     }
+    else if (uStraight == 2 && id == 253.) {
+      c = texelFetch(uPaving, tilePixel & 15, 0).rgb * uTint;
+    }
+    else if (uStraight == 2 && id == 0.) {
+      if (any(lessThan(q, vec2(0.))) || any(greaterThan(q, vec2(1.)))) discard;
+      c = texture(uTop, q).rgb;
+    }
     else if (id > .5 && id < 254.5) {
       if (abs(texelFetch(uDots, tilePixel, 0).r * 255. - id) > .5) discard;
       c = texture(uTop, q).rgb;
@@ -770,12 +1040,21 @@ static const char kGroundF[] = GLSL_FLD(
       float b2 = clamp((.2 - h.x) / max(w.x, .05) + .5, 0., 1.) - clamp((h.x - .8) / max(w.x, .05) + .5, 0., 1.);
       c *= 1. + (b1 * .10 + b2 * .05) * clamp(1.6 - 2. * max(w.x, w.y), 0., 1.);
     }
-    o = vec4(c * shade, 1.); });
+    c *= shade;
+    if (uStraight == 2 && uFieldView.w > 0.) {
+      /* Invert the fixed 45-degree lens on the chimney-cap plane. */
+      vec2 screen = (gl_FragCoord.xy - .5 * uFieldView.xy) * vec2(192.,-224.) / uFieldView.y;
+      vec2 pos = screen * ((560. - 112. * uFieldView.z) / (560. + screen.y * uFieldView.z));
+      ivec2 at = ivec2(floor(vec2(256.,200.) + pos));
+      if (all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, ivec2(512,384))))
+        c += (texelFetch(uLow, at, 0).rgb * 255. - 128.) / 127.;
+    }
+    o = vec4(clamp(c, 0., 1.), 1.); });
 static const char kBodyV[] = GLSL(
   uniform mat4 uVP; uniform vec4 uBox; uniform vec3 uFoot; uniform float uWho; out vec2 t;
   void main() { vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1); t = mix(uBox.xy, uBox.zw, q);
     if (uWho < 0.) {
-      gl_Position = uVP * vec4(t.x + uFoot.x, 0., uFoot.z + t.y * 1.41421356, 1.);
+      gl_Position = uVP * vec4(t.x + uFoot.x, uFoot.y, uFoot.z + t.y * 1.41421356, 1.);
       t = q * 2. - 1.; return;
     }
     gl_Position = uVP * vec4(t.x + uFoot.x, uFoot.y - t.y * 1.41421356, uFoot.z, 1.); });
@@ -806,6 +1085,8 @@ static void FieldInit(void)
 #ifdef _WIN32
   if (QolIniGet("FieldSurface", setting, sizeof setting))
     s_surface_default = SDL_strcasecmp(setting, "off") && SDL_strcasecmp(setting, "false") && strcmp(setting, "0");
+  if (QolIniGet("NarsheBuildings", setting, sizeof setting))
+    s_models_default = SDL_strcasecmp(setting, "off") && SDL_strcasecmp(setting, "false") && strcmp(setting, "0");
   if (QolIniGet("FieldStraight", setting, sizeof setting))
     s_straight_default = SDL_strcasecmp(setting, "off") && SDL_strcasecmp(setting, "false") && strcmp(setting, "0");
   fprintf(stderr, "[field] connected scenery %s, straight lines %s, hold G to compare, End for 2D\n",
@@ -826,6 +1107,9 @@ static void FieldInit(void)
   s_fld_prog[F_GROUND] = Program(kGroundV, kGroundF, "field ground");
   s_fld_prog[F_BODY] = Program(kBodyV, kBodyF, "field body");
   s_fld_prog[F_PAGE] = Program(kPageV, kPageF, "field page");
+#ifdef _WIN32
+  s_fld_paving = Blank(16, 16, GL_NEAREST);
+#endif
   s_fld_full = Blank(256, 224, GL_NEAREST);
   s_fld_bg = Blank(256, 224, GL_NEAREST);
   if (s_fld_full_rows) s_fld_fx = Table(GL_RG16UI, 2, FLD_H, GL_RG_INTEGER, GL_UNSIGNED_SHORT);
@@ -896,17 +1180,34 @@ static void FieldUpload(void)
   const RelV *mesh = s_rel.v;
   int quads = s_rel.quads;
 #ifdef _WIN32
-  if (s_rel_new) BuildSurface(&s_rel);
+  if (s_rel_new) {
+    BuildSurface(&s_rel);
+    if (s_town.paved) Upload(s_fld_paving, 16, 16, (const uint8_t *)s_town.paving);
+  }
   const uint8_t *keys = snesrecomp_sdl_get_keyboard_state();
   const int compare = keys && keys[SDL_SCANCODE_G] && SDL_GetKeyboardFocus();
+  const int model = s_surface_default && s_straight_default && s_town.count && s_surface.count;
   const int surface = s_surface.count && (s_surface_default || compare);
   s_straight = surface && (s_surface_default ? s_straight_default != compare : s_straight_default);
+  /* In town G compares the solids to Update 4 with an identical camera.
+   * Outside town keep the previous surface and comparison preferences. */
+  if (model) s_straight = 1;
+  s_buildings = model && (s_models_default != compare);
   if (surface != s_surface_on) { s_surface_on = surface; upload = 1; }
   if (surface) { mesh = s_surface.mesh[0]; quads = s_surface.count; }
 #endif
   if (upload) {
     glBindBuffer(GL_ARRAY_BUFFER, s_fld_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)quads * 4 * sizeof(RelV)), mesh, GL_STATIC_DRAW);
+    const GLsizeiptr bytes = (GLsizeiptr)((size_t)quads * 4 * sizeof(RelV));
+#ifdef _WIN32
+    if (surface && s_town.count) {
+      const GLsizeiptr extra = (GLsizeiptr)((size_t)s_town.count * sizeof s_town.face[0]);
+      glBufferData(GL_ARRAY_BUFFER, bytes + extra, NULL, GL_STATIC_DRAW);
+      glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, mesh);
+      glBufferSubData(GL_ARRAY_BUFFER, bytes, extra, s_town.face);
+    } else
+#endif
+      glBufferData(GL_ARRAY_BUFFER, bytes, mesh, GL_STATIC_DRAW);
   }
   if (s_rel_new) {
     glBindTexture(GL_TEXTURE_2D, s_fld_dots);
@@ -988,6 +1289,14 @@ static void FieldLand(int wrap)
     if (!n) continue;
     glUniform4f(FU(F_GROUND, "uOff"), (float)(ox * W), (float)(oy * H) * FLD_S, (float)(ox * W), (float)(oy * H));
     s_multi(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, first, n, base);
+#ifdef _WIN32
+    if (s_buildings) {
+      const GLsizei indices = s_town.count * 6;
+      const GLint vertex = s_surface.count * 4;
+      s_multi(GL_TRIANGLES, &indices, GL_UNSIGNED_SHORT, first, 1, &vertex);
+      s_quads += s_town.count;
+    }
+#endif
   }
 }
 #ifndef __SWITCH__
@@ -1065,6 +1374,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glUniform4f(FU(F_PAGE, "uGain"), s_fl.gain[0], s_fl.gain[1], s_fl.gain[2], s_fl.conf);
   glUniform3f(FU(F_PAGE, "uBack"), (nothing & 255) / 255.0f, (nothing >> 8 & 255) / 255.0f, (nothing >> 16 & 255) / 255.0f);
   glUniform1i(FU(F_PAGE, "uRedraw"), s_fc.redraw || s_straight);
+  glUniform1i(FU(F_PAGE, "uBuildings"), s_buildings);
   /* Where the layers provide no floor, the fallback is shaded again by the
    * ground pass. Avoid making this exposed strip almost black. */
   glUniform1f(FU(F_PAGE, "uBacking"), s_fld_backing);
@@ -1103,7 +1413,8 @@ static int FieldScene(int dw, int dh, int w, int h)
   glClearColor(0, 0, 0, 1);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   glUseProgram(s_fld_prog[F_GROUND]);
-  glUniform1i(FU(F_GROUND, "uStraight"), s_straight);
+  glUniform1i(FU(F_GROUND, "uStraight"), s_buildings ? 2 : s_straight);
+  glUniform4f(FU(F_GROUND, "uFieldView"), (float)w, (float)h, lens, (float)s_has_fx);
   glUniform1f(FU(F_GROUND, "uBevel"), (float)s_fld_bevel);
   glUniformMatrix4fv(FU(F_GROUND, "uVP"), 1, GL_FALSE, vp.m);
   Bind(0, s_fld_page[0]); glUniform1i(FU(F_GROUND, "uTop"), 0);
@@ -1111,6 +1422,12 @@ static int FieldScene(int dw, int dh, int w, int h)
   Bind(2, s_fld_dots); glUniform1i(FU(F_GROUND, "uDots"), 2);
   glUniform2f(FU(F_GROUND, "uOrg"), (float)(s_fl.x - FLD_X), (float)(s_fl.y - FLD_Y));
   glUniform3f(FU(F_GROUND, "uSize"), s_rel.w * 16.0f, s_rel.h * 16.0f, (float)wrap);
+#ifdef _WIN32
+  if (s_buildings) {
+    Bind(3, s_fld_paving); glUniform1i(FU(F_GROUND, "uPaving"), 3);
+    glUniform3f(FU(F_GROUND, "uTint"), s_fl.gain[0], s_fl.gain[1], s_fl.gain[2]);
+  }
+#endif
   glBindVertexArray(s_fld_vao);
   FieldLand(wrap);
 
@@ -1121,7 +1438,10 @@ static int FieldScene(int dw, int dh, int w, int h)
     for (; k > 0 && s_fc.body[order[k - 1]].foot > s_fc.body[i].foot; k--) order[k] = order[k - 1];
     order[k] = i;
   }
-  glDisable(GL_DEPTH_TEST);
+  /* The arch and solid returns may hide actors. Test the upright quads
+   * against those faces without letting their transparent texels write Z. */
+  if (!s_buildings) glDisable(GL_DEPTH_TEST);
+  else glDepthMask(GL_FALSE);
   glBindVertexArray(s_vao);
   glUseProgram(s_fld_prog[F_BODY]);
   glUniformMatrix4fv(FU(F_BODY, "uVP"), 1, GL_FALSE, vp.m);
@@ -1133,7 +1453,7 @@ static int FieldScene(int dw, int dh, int w, int h)
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glUniform1f(who_at, -1);
-    glUniform3f(foot_at, (float)s_fl.x, 0, s_fl.y * FLD_S);
+    glUniform3f(foot_at, (float)s_fl.x, s_buildings ? .125f : 0, s_fl.y * FLD_S);
     for (int k = 0; k < n; k++) {
       const int x0 = s_fc.body[k].x, x1 = s_fc.body[k].x1, foot = s_fc.body[k].foot;
       if (x1-x0 < 12 || x1-x0 > 32 || foot-s_fc.body[k].y < 19 || foot < 12 || foot > 214) continue;
@@ -1159,6 +1479,8 @@ static int FieldScene(int dw, int dh, int w, int h)
     glUniform1f(who_at, (float)(k + 1));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   }
+
+  if (s_buildings) { glDepthMask(GL_TRUE); glDisable(GL_DEPTH_TEST); }
 
   /* ── the lens, and the windows with text over it ── */
   Pass(P_BLOOM, s_fb[0], w / 4, h / 4, s_c0, 0, NULL);
