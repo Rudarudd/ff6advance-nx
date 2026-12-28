@@ -367,8 +367,121 @@ static void FieldRelief(void)
 #endif
   if (!s_rel_thread) { ReliefWork(&s_rel_next); ReliefTake(); }
 }
+#ifdef _WIN32
+/* A single sheet for all painted scenery. The relief solver still supplies
+ * elevations, but a roof no longer splits into independently projected strips.
+ * Only heights are filtered. The pixels come from the intact field page. */
+enum { SURF_W = REL_W * 2, SURF_H = REL_H * 2, SURF_ID = 254 };
+static int s_surface_default = 1, s_surface_on;
+static struct {
+  float height[SURF_H][SURF_W];
+  RelV mesh[SURF_H * SURF_W][4];
+  int start[REL_CW * REL_CH + 1], count;
+} s_surface;
+
+/* A bounded grade keeps the projected surface from folding at a tall edge.
+ * Sweep twice in each direction so the bound also holds across a map wrap. */
+static void SurfaceSlope(float *line, int n)
+{
+  for (int i = 0; i < 2 * n; i++) {
+    const int j = i % n;
+    line[j] = fminf(line[j], line[(j + n - 1) % n] + 5);
+  }
+  for (int i = 2 * n - 1; i >= 0; i--) {
+    const int j = i % n;
+    line[j] = fminf(line[j], line[(j + 1) % n] + 5);
+  }
+}
+static void BuildSurface(const Relief *r)
+{
+  static float cell[SURF_H][SURF_W], rise[SURF_H][SURF_W];
+  static uint8_t light[SURF_H][SURF_W];
+  const int w = 2 * r->w, h = 2 * r->h;
+  float (*z)[SURF_W] = s_surface.height;
+  s_surface.count = 0;
+  if (w <= 0 || h <= 0 || w > SURF_W || h > SURF_H) return;
+  memset(rise, 0, sizeof rise);
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    const float top = r->hi[y/2][x/2], bottom = r->lo[y/2][x/2];
+    cell[y][x] = r->rock ? ReliefSkin(r, x * 8.f + 4, y * 8.f + 4)
+                         : top + (bottom - top) * (y & 1 ? .75f : .25f);
+  }
+  /* Average elevations only where a front actually covers the painting.
+   * Exclude artificial sides, door interiors and hidden replacement floors. */
+  for (int i = 0; i < r->quads; i++) {
+    const RelV *v = r->v + 4 * i;
+    if (!v->id || v->id >= 253) continue;
+    const int x0 = v[0].t[0] / 8, x1 = v[3].t[0] / 8;
+    const int y0 = v[0].t[1] / 8, y1 = v[3].t[1] / 8;
+    if (x0 < 0 || y0 < 0 || x1 > 8*w || y1 > 8*h || y1 <= y0) continue;
+    for (int y = y0 | 1; y < y1; y += 2) {
+      const float t = (y + .5f - y0) / (y1 - y0);
+      const float up = (v[0].p[1] + t * (v[1].p[1] - v[0].p[1])) / 8;
+      for (int x = x0 | 1; x < x1; x += 2) {
+        if (g_relief_dots[y][x][0] != v->id) continue;
+        rise[y/8][x/8] += fminf(48, fmaxf(0, up - cell[y/8][x/8])) / 16;
+      }
+    }
+  }
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+    cell[y][x] = fminf(72, fmaxf(-72, cell[y][x] + .75f * rise[y][x]));
+  /* Average the four cells that share a vertex, then smooth the slope. */
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    const int a = (x+w-1)%w, b = (y+h-1)%h;
+    z[y][x] = .25f * (cell[y][x] + cell[y][a] + cell[b][x] + cell[b][a]);
+  }
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+    cell[y][x] = .5f*z[y][x] + .25f*(z[y][(x+w-1)%w] + z[y][(x+1)%w]);
+  for (int x = 0; x < w; x++) {
+    float col[SURF_H];
+    for (int y = 0; y < h; y++)
+      col[y] = .5f*cell[y][x] + .25f*(cell[(y+h-1)%h][x] + cell[(y+1)%h][x]);
+    SurfaceSlope(col, h);
+    /* Use the same tie direction above and below zero to keep the bound. */
+    for (int y = 0; y < h; y++) z[y][x] = floorf(col[y]*8 + .5f) / 8;
+  }
+  for (int y = 0; y < h; y++) SurfaceSlope(z[y], w);
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    const float dx = z[y][(x+1)%w] - z[y][(x+w-1)%w];
+    const float dy = z[(y+1)%h][x] - z[(y+h-1)%h][x];
+    light[y][x] = (uint8_t)lrintf(128 + dx * 1.25f + dy * .65f);
+  }
+  /* Retain the existing draw order by chunk. Wrapped copies share exactly
+   * the same heights and lighting at their common boundary. */
+  const int step = REL_CHUNK * 2;
+  for (int cy = 0; cy < REL_CH; cy++) for (int cx = 0; cx < REL_CW; cx++) {
+    s_surface.start[cy*REL_CW+cx] = s_surface.count;
+    for (int y = cy*step; y < (cy+1)*step && y < h; y++)
+      for (int x = cx*step; x < (cx+1)*step && x < w; x++) {
+        RelV *quad = s_surface.mesh[s_surface.count++];
+        for (int k = 0; k < 4; k++) {
+          const int a = x + (k >> 1), b = y + (k & 1);
+          const int16_t up = (int16_t)(z[b%h][a%w] * 8);
+          const int16_t u = (int16_t)(a*64), v = (int16_t)(b*64);
+          quad[k] = (RelV){{u, up, (int16_t)(v + up)}, {u,v}, light[b%h][a%w], SURF_ID};
+        }
+      }
+  }
+  s_surface.start[REL_CW*REL_CH] = s_surface.count;
+}
+/* Match the two triangles in the index buffer, including the diagonal. */
+static float SurfaceHeight(float x, float y)
+{
+  const int w = 2*s_rel.w, h = 2*s_rel.h;
+  const float u = x/8, v = y/8;
+  const int i = (int)floorf(u), j = (int)floorf(v);
+  const int a = (i%w+w)%w, b = (j%h+h)%h, c = (a+1)%w, d = (b+1)%h;
+  const float fx = u - i, fy = v - j;
+  const float (*z)[SURF_W] = s_surface.height;
+  if (fx + fy <= 1) return (1-fx-fy)*z[b][a] + fx*z[b][c] + fy*z[d][a];
+  return (fx+fy-1)*z[d][c] + (1-fy)*z[b][c] + (1-fx)*z[d][a];
+}
+#endif
 static float FieldHeight(float x, float y)                 /* of the ground drawn there */
 {
+#ifdef _WIN32
+  if (s_surface_on) return SurfaceHeight(x, y);
+#endif
   if (s_rel.rock) return ReliefSkin(&s_rel, x - floorf(x / (float)(s_rel.w * 16)) * (float)(s_rel.w * 16), y - floorf(y / (float)(s_rel.h * 16)) * (float)(s_rel.h * 16));
   const int tx = (int)floorf(x / 16) & (s_rel.w - 1), ty = (int)floorf(y / 16) & (s_rel.h - 1);
   for (int d = 0; d < 5; d++) for (int s = 1; s >= -1; s -= 2) {       /* a foot behind a wall: the floor near it */
@@ -561,7 +674,10 @@ static const char kGroundF[] = GLSL_FLD(
     vec2 w = fwidth(t); float shade = l; vec3 c;
     ivec2 tilePixel = ivec2(floor(t)) & (ivec2(uSize.xy) - 1);
     vec2 i = floor(t - .5) + .5; vec2 f = t - i; vec2 q = (i + clamp((f - .5) / max(w, vec2(1e-3)) + .5, 0., 1.) - uOrg) / vec2(512., 384.);
-    if (id > .5 && id < 254.5) {
+    /* 254 is the continuous surface. The top page already includes both
+     * original background layers, regardless of the inferred object mask. */
+    if (id == 254.) c = texture(uTop, q).rgb;
+    else if (id > .5 && id < 254.5) {
       if (abs(texelFetch(uDots, tilePixel, 0).r * 255. - id) > .5) discard;
       c = texture(uTop, q).rgb;
     } else if (id < .5) c = texture(uTop, (floor(t) + .5 - uOrg) / vec2(512., 384.)).rgb;
@@ -600,6 +716,11 @@ static GLuint Table(GLenum kind, int w, int h, GLenum fmt, GLenum type)      /* 
 static void FieldInit(void)
 {
   char setting[32], *end;
+#ifdef _WIN32
+  if (QolIniGet("FieldSurface", setting, sizeof setting))
+    s_surface_default = SDL_strcasecmp(setting, "off") && SDL_strcasecmp(setting, "false") && strcmp(setting, "0");
+  fprintf(stderr, "[field] connected scenery %s, hold G to compare, End for 2D\n", s_surface_default ? "on" : "off");
+#endif
   if (QolIniGet("FieldPixelBevel", setting, sizeof setting))
     s_fld_bevel = !SDL_strcasecmp(setting, "on") || !strcmp(setting, "1") || !SDL_strcasecmp(setting, "true");
   if (QolIniGet("FieldPerspective", setting, sizeof setting)) {
@@ -657,9 +778,22 @@ static void FieldUpload(void)
   static uint32_t rgb[256], held[2][224][256];
   static uint16_t vram[0x8000];
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-  if (s_rel_new) {
+  int upload = s_rel_new;
+  const RelV *mesh = s_rel.v;
+  int quads = s_rel.quads;
+#ifdef _WIN32
+  if (s_rel_new) BuildSurface(&s_rel);
+  const uint8_t *keys = snesrecomp_sdl_get_keyboard_state();
+  const int compare = keys && keys[SDL_SCANCODE_G] && SDL_GetKeyboardFocus();
+  const int surface = s_surface.count && (s_surface_default != compare);
+  if (surface != s_surface_on) { s_surface_on = surface; upload = 1; }
+  if (surface) { mesh = s_surface.mesh[0]; quads = s_surface.count; }
+#endif
+  if (upload) {
     glBindBuffer(GL_ARRAY_BUFFER, s_fld_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)s_rel.quads * 4 * sizeof(RelV)), s_rel.v, GL_STATIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)quads * 4 * sizeof(RelV)), mesh, GL_STATIC_DRAW);
+  }
+  if (s_rel_new) {
     glBindTexture(GL_TEXTURE_2D, s_fld_dots);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, REL_PW);
     static uint32_t rows[REL_H];
@@ -715,13 +849,17 @@ static void FieldLand(int wrap)
   static GLsizei count[REL_CW * REL_CH];
   static GLint base[REL_CW * REL_CH];
   static const void *first[REL_CW * REL_CH];               /* all zero: the shared index list */
+  const int *start = s_rel.start;
+#ifdef _WIN32
+  if (s_surface_on) start = s_surface.start;
+#endif
   const int W = s_rel.w * 16, H = s_rel.h * 16, x0 = s_fl.x - FLD_X + 8, y0 = s_fl.y - FLD_Y + 4, x1 = x0 + FLD_W - 16, y1 = y0 + FLD_H - 8;
   for (int oy = wrap ? -1 : 0; oy <= wrap; oy++) for (int ox = wrap ? -1 : 0; ox <= wrap; ox++) {
     int n = 0;
-    for (int cy = 0; cy < H / 128; cy++) for (int cx = 0; cx < (W + 127) / 128; cx++) {
-      const int X = cx * 128 + ox * W, Y = cy * 128 + oy * H, c = cy * REL_CW + cx, q = s_rel.start[c + 1] - s_rel.start[c];
+    for (int cy = 0; cy < (H + 127) / 128; cy++) for (int cx = 0; cx < (W + 127) / 128; cx++) {
+      const int X = cx * 128 + ox * W, Y = cy * 128 + oy * H, c = cy * REL_CW + cx, q = start[c + 1] - start[c];
       if (!q || X + 160 < x0 || X - 32 > x1 || Y + 160 < y0 || Y - 32 > y1) continue;
-      count[n] = (q > FLD_QUADS ? FLD_QUADS : q) * 6; base[n++] = s_rel.start[c] * 4; s_quads += q;
+      count[n] = (q > FLD_QUADS ? FLD_QUADS : q) * 6; base[n++] = start[c] * 4; s_quads += q;
     }
     if (!n) continue;
     glUniform4f(FU(F_GROUND, "uOff"), (float)(ox * W), (float)(oy * H) * FLD_S, (float)(ox * W), (float)(oy * H));
@@ -861,7 +999,11 @@ static int FieldScene(int dw, int dh, int w, int h)
   const GLint foot_at = FU(F_BODY, "uFoot"), box_at = FU(F_BODY, "uBox"), who_at = FU(F_BODY, "uWho");
   for (int i = 0; i < n; i++) {
     const int k = order[i], foot = s_fc.body[k].foot;
-    const float g = FieldHeight(s_fl.x + (s_fc.body[k].x + s_fc.body[k].x1) / 2.0f, s_fl.y + foot - 4.0f);
+    float row = s_fl.y + foot - 4.0f;
+#ifdef _WIN32
+    if (s_surface_on) row = (float)(s_fl.y + foot);
+#endif
+    const float g = FieldHeight(s_fl.x + (s_fc.body[k].x + s_fc.body[k].x1) / 2.0f, row);
     glUniform3f(foot_at, (float)s_fl.x, (g + foot) * FLD_S, (s_fl.y + foot + g) * FLD_S);
     glUniform4f(box_at, s_fc.body[k].x, s_fc.body[k].y, s_fc.body[k].x1, s_fc.body[k].y1);
     glUniform1f(who_at, (float)(k + 1));
