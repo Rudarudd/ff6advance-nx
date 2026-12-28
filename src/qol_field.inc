@@ -34,6 +34,15 @@ static SDL_Thread *s_rel_thread;
 static SDL_atomic_t s_rel_done;
 static int s_rel_map = -1, s_rel_new;
 static int s_fld_ready, s_fld_failed;
+#if defined(_WIN32)
+static int s_fld_bevel = 0;
+static const int s_fld_full_rows = 1;
+static float s_fld_perspective = .30f;
+#else
+static int s_fld_bevel = 1;
+static const int s_fld_full_rows = 0;
+static float s_fld_perspective = 1.0f;
+#endif
 enum { F_GROUND, F_BODY, F_PAGE };
 static GLuint s_fld_prog[3], s_fld_full, s_fld_bg, s_fld_ui, s_fld_vao, s_fld_vbo, s_fld_ebo,
               s_fld_dots, s_fld_word, s_fld_vram, s_fld_rgb, s_fld_room, s_fld_under, s_fld_page[2], s_fld_fb;
@@ -411,7 +420,8 @@ static void FieldPage(void)
    * of them are, now and then, to see whether that still holds everywhere. */
   static int left;
   const int whole = !s_fc.thrift;
-  int same = s_fc.lit == 15 && !s_fc.redraw && !s_fl.fresh && n + bare > 60 && !apart && SnesOpenGLSceneShown;
+  /* Full rows keep the original PPU colours on adjacent lines during scroll. */
+  int same = !s_fld_full_rows && s_fc.lit == 15 && !s_fc.redraw && !s_fl.fresh && n + bare > 60 && !apart && SnesOpenGLSceneShown;
   if (s_fl.fresh) memset(s_fc.odd, 0, sizeof s_fc.odd);
   if (same && whole) {
     uint8_t odd[14] = {0};
@@ -537,19 +547,24 @@ static const char kGroundV[] = GLSL(
   void main() { t = aT / 8. + uOff.zw; l = aL.x / 128.; id = aL.y; gl_Position = uVP * vec4(aP * vec3(.125, .17677670, .17677670) + vec3(uOff.x, 0., uOff.y), 1.); });
 static const char kGroundF[] = GLSL_FLD(
   in vec2 t; in float l; flat in float id; out vec4 o; uniform sampler2D uTop; uniform sampler2D uLow; uniform sampler2D uDots; uniform vec2 uOrg; uniform vec3 uSize;
+  uniform float uBevel;
   void main() {
     vec2 w = fwidth(t); float shade = l; vec3 c;
+    ivec2 tilePixel = ivec2(floor(t)) & (ivec2(uSize.xy) - 1);
     vec2 i = floor(t - .5) + .5; vec2 f = t - i; vec2 q = (i + clamp((f - .5) / max(w, vec2(1e-3)) + .5, 0., 1.) - uOrg) / vec2(512., 384.);
     if (id > .5 && id < 254.5) {
-      if (abs(texelFetch(uDots, ivec2(floor(t)) & (ivec2(uSize.xy) - 1), 0).r * 255. - id) > .5) discard;
+      if (abs(texelFetch(uDots, tilePixel, 0).r * 255. - id) > .5) discard;
       c = texture(uTop, q).rgb;
     } else if (id < .5) c = texture(uTop, (floor(t) + .5 - uOrg) / vec2(512., 384.)).rgb;
-    else { vec2 d = texture(uDots, t / vec2(2048., 1024.)).rg; if (d.r > .99) discard; c = texture(uLow, q).rgb; shade *= d.g; }
+    /* Ground and objects must wrap at the same map edge, even on small maps. */
+    else { vec2 d = texelFetch(uDots, tilePixel, 0).rg; if (d.r > .99) discard; c = texture(uLow, q).rgb; shade *= d.g; }
     if (uSize.z < .5) { vec2 d = min(t, uSize.xy - t); shade *= clamp(min(d.x, d.y) / 26., 0., 1.); }
-    vec2 h = fract(t);                                       /* every dot a small block: lit above, shaded below */
-    float b1 = clamp((.2 - h.y) / max(w.y, .05) + .5, 0., 1.) - clamp((h.y - .8) / max(w.y, .05) + .5, 0., 1.);
-    float b2 = clamp((.2 - h.x) / max(w.x, .05) + .5, 0., 1.) - clamp((h.x - .8) / max(w.x, .05) + .5, 0., 1.);
-    if (id > .5) c *= 1. + (b1 * .10 + b2 * .05) * clamp(1.6 - 2. * max(w.x, w.y), 0., 1.);
+    if (uBevel > .5 && id > .5) {
+      vec2 h = fract(t);
+      float b1 = clamp((.2 - h.y) / max(w.y, .05) + .5, 0., 1.) - clamp((h.y - .8) / max(w.y, .05) + .5, 0., 1.);
+      float b2 = clamp((.2 - h.x) / max(w.x, .05) + .5, 0., 1.) - clamp((h.x - .8) / max(w.x, .05) + .5, 0., 1.);
+      c *= 1. + (b1 * .10 + b2 * .05) * clamp(1.6 - 2. * max(w.x, w.y), 0., 1.);
+    }
     o = vec4(c * shade, 1.); });
 static const char kBodyV[] = GLSL(
   uniform mat4 uVP; uniform vec4 uBox; uniform vec3 uFoot; out vec2 t;
@@ -575,6 +590,19 @@ static GLuint Table(GLenum kind, int w, int h, GLenum fmt, GLenum type)      /* 
 }
 static void FieldInit(void)
 {
+  char setting[32], *end;
+  if (QolIniGet("FieldPixelBevel", setting, sizeof setting))
+    s_fld_bevel = !SDL_strcasecmp(setting, "on") || !strcmp(setting, "1") || !SDL_strcasecmp(setting, "true");
+  if (QolIniGet("FieldPerspective", setting, sizeof setting)) {
+    long n = strtol(setting, &end, 10);
+    if (end != setting && !*end && n >= 0 && n <= 100) s_fld_perspective = (float)n / 100;
+  }
+#if defined(_WIN32) && SNESRECOMP_SDL3
+  int interval = 0;
+  if (SDL_GL_GetSwapInterval(&interval))
+    fprintf(stderr, "[field] OpenGL swap interval %d, perspective %.0f%%, pixel bevel %s\n",
+            interval, 100 * s_fld_perspective, s_fld_bevel ? "on" : "off");
+#endif
   s_fld_prog[F_GROUND] = Program(kGroundV, kGroundF, "field ground");
   s_fld_prog[F_BODY] = Program(kBodyV, kBodyF, "field body");
   s_fld_prog[F_PAGE] = Program(kPageV, kPageF, "field page");
@@ -775,11 +803,16 @@ static int FieldScene(int dw, int dh, int w, int h)
   else if (!s_steady_camera)
     s_fl.h += (want - s_fl.h) * .12f;
   map = s_fl.map; frame = s_fl.frame;
-  const float pitch = .72f, dist = 560, near = 120, far = 1800;
+  /* At 45 degrees the height term cancels out of each projected map row.
+   * Blend from orthographic to the old lens with the same scale at the
+   * target and matching clip planes. People and scenery share this matrix. */
+  const float lens = s_fld_perspective, pitch = .7853981634f + lens * (.72f - .7853981634f);
+  const float dist = 560, near = 120, far = 1800, flat = (1 - lens) * dist;
   const float tgt[3] = {cx, s_fl.h * FLD_S, (cy + s_fl.h) * FLD_S};
   const float eye[3] = {tgt[0], tgt[1] + sinf(pitch) * dist, tgt[2] + cosf(pitch) * dist};
   const Mat proj = {{2 * dist * (7 / 6.0f) * h / 224 / w, 0, 0, 0, 0, 2 * dist / 224, 0, 0,
-                     0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0}};
+                     0, 0, (lens * (far + near) + 2 * flat) / (near - far), -lens,
+                     0, 0, (lens * 2 * far * near + flat * (far + near)) / (near - far), flat}};
   const Mat vp = Mul(proj, Look(eye, tgt));
 
   const int wrap = s_fl.x + 8 < -8 || s_fl.y + 9 < -8 || s_fl.x + 248 > s_rel.w * 16 + 8 || s_fl.y + 214 > s_rel.h * 16 + 8;
@@ -791,6 +824,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glClearColor(0, 0, 0, 1);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   glUseProgram(s_fld_prog[F_GROUND]);
+  glUniform1f(FU(F_GROUND, "uBevel"), (float)s_fld_bevel);
   glUniformMatrix4fv(FU(F_GROUND, "uVP"), 1, GL_FALSE, vp.m);
   Bind(0, s_fld_page[0]); glUniform1i(FU(F_GROUND, "uTop"), 0);
   Bind(1, s_fld_page[1]); glUniform1i(FU(F_GROUND, "uLow"), 1);
@@ -834,6 +868,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, dw, dh);
   glUseProgram(s_bat_prog[B_FINAL]);
+  glUniform2f(BU(B_FINAL, "uHeat"), 0, 0);  /* do not inherit a battle's distortion */
   Bind(0, s_c0); glUniform1i(BU(B_FINAL, "uT"), 0);
   Bind(1, s_b[1]); glUniform1i(BU(B_FINAL, "uB"), 1);
   glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -842,6 +877,7 @@ static int FieldScene(int dw, int dh, int w, int h)
   glUseProgram(s_bat_prog[B_FLAT]);
   Bind(0, s_fld_ui); glUniform1i(BU(B_FLAT, "uT"), 0);
   glUniform1f(BU(B_FLAT, "uWide"), -1);
+  glUniform1f(BU(B_FLAT, "uAll"), 0);
   const float kx = 256 * (7 / 6.0f) * dh / 224 / dw;
   static const Mat one = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
   glUniformMatrix4fv(BU(B_FLAT, "uVP"), 1, GL_FALSE, one.m);
