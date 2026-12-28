@@ -28,6 +28,11 @@ static struct {
 } s_cap;
 static struct { int valid, box, menu, tick, last, shown, horizon, scene, dims, seven, rays; float glow[3], gx, gy, push[BAT_ACTORS]; uint8_t touch[6]; } s_bat;
 static int s_bat_failed, s_bat_ready;
+#ifdef _WIN32
+static int s_stage_return, s_court, s_narshe_origin;
+static unsigned s_stage_last;
+static int BatCourtMatch(void);
+#endif
 static GLuint s_bat_prog[4], s_bat_bg, s_bat_fx, s_bat_dim, s_bat_ui, s_bat_px, s_bat_side;
 enum { B_STAGE, B_SPRITE, B_FLAT, B_FINAL };
 
@@ -308,6 +313,10 @@ static int BattleFrame(void)
   const int in = s_bat_on && !s_bat_failed && SnesOpenGLScene && QolVoxelAvailable() && InBattle();
   PpuLineLayersHook = in ? BatLine : NULL;
   PpuLineWantedHook = NULL;
+#ifdef _WIN32
+  if (in) { s_stage_last = s_frame; s_stage_return = 1; }
+  else s_court = 0;
+#endif
   if (in) s_bat.tick++;
   else s_cap.seen = s_bat.valid = s_bat.tick = s_bat.shown = 0;
   for (int k = 0; k < BAT_ACTORS; k++)                 /* what the old screen's edge cut goes to the new one */
@@ -366,6 +375,12 @@ static int BattleReady(void)
   if (w > 0) { s_bat.gx += (sx / w - s_bat.gx) * .3f; s_bat.gy += (sy / w - s_bat.gy) * .3f; }
   s_bat.horizon = s_cap.horizon;
   s_bat.scene = s_cap.scene;
+#ifdef _WIN32
+  if (!s_court && s_narshe_origin && BatCourtMatch()) {
+    s_court = 1;
+    fprintf(stderr,"[narshe] courtyard stage %08x, floor %d\n",(unsigned)s_cap.hash,s_bat.horizon);
+  }
+#endif
   /* Feet: the lowest drawn row, unless the game says where the shadow lies. */
   for (int k = 0; k < BAT_ACTORS; k++) {
     BatPic *q = &s_cap.pic[k];
@@ -422,10 +437,16 @@ static float BatDepth(float row) { return BAT_DIST * BAT_EYE / (row - BAT_VAN); 
   vec3 glow(vec2 p) { vec2 d = (p - uGlowAt) / vec2(150., 95.); return uGlow / (1. + dot(d, d) * 2.5); })
 #define GLSL_BAT(...) "#version 330 core\n" BAT_TEX "\n" #__VA_ARGS__
 static const char kStageV[] = GLSL(
-  uniform mat4 uVP; uniform vec4 uA; uniform vec4 uB; out vec3 w;
+  uniform mat4 uVP; uniform vec4 uA; uniform vec4 uB; uniform vec3 uRef; out vec3 w;
   void main() {
     vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1);
-    w = vec3(mix(uA.x, uB.x, q.x), mix(uA.y, uB.y, q.y), mix(uA.z, uB.z, q.y)); gl_Position = uVP * vec4(w, 1.); });
+    if (uA.w > 0.) {
+      vec2 uv = mix(uA.xy,uB.xy,q);
+      vec2 z = mix(uA.zw,uB.zw,q.y);
+      float d = mix(z.x,z.y,q.x);
+      w = vec3((uv.x-128.)*d/uRef.x,uRef.y-(uv.y-uRef.z)*d/uRef.x,uRef.x-d);
+    } else w = vec3(mix(uA.x, uB.x, q.x), mix(uA.y, uB.y, q.y), mix(uA.z, uB.z, q.y));
+    gl_Position = uVP * vec4(w, 1.); });
 /* Past the old screen the painting goes on with a piece of itself that joins well
  * (uSide: how far back, left, right and below), not with its mirror image: axes
  * of symmetry show at once. */
@@ -456,6 +477,7 @@ static const char kStageF[] = GLSL_BAT(
       if (hi > 145. && uSide.z > 1.5 && p.y > 140.) c = mix(along(vec2(p.x, max(p.y - uSide.z, lo)), e), c, (146. - p.y) / 6.);
     } else if (uSide.z > 1.5) c = along(vec2(p.x, max(146. - uSide.z + mod(p.y - 146., uSide.z), lo)), e);
     else c = along(vec2(p.x, max(292. - p.y, lo)), e) * (uSide.z > .5 ? 1. : max(1. - (p.y - 146.) / 26., 0.));
+    if (uEdge.z > 0.) c *= mix(uEdge.z,1.,uPale);
     if (hi > 145.) c *= mix(1., .4, smoothstep(140., 210., at.y));
     if (uEdge.x > .5) {
       vec3 s = (uSM * vec4(w, 1.)).xyz * .5 + .5; float a = 0.;
@@ -587,6 +609,77 @@ static void BatWall(const Mat *vp, float x0, float y0, float z0, float x1, float
   glUniform3f(BU(B_STAGE, "uSide"), side ? side[0] : 1, side ? side[1] : 1, s_bat.scene < 0 ? 1 : kHorizon[s_bat.scene].down);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
+
+#ifdef _WIN32
+/* The street battle has an opening through a dark shed at the right,
+ * a second patch of sky to the left and a sunlit facade between them.
+ * Sample only BG2, away from the figures, lettering and their shadows.
+ * Compare ratios so a fade or a palette change need not move the set. */
+static int BatPatch(int x, int y, int channel)
+{
+  int sum = 0;
+  for (int j = y-2; j <= y+2; j++) for (int i = x-2; i <= x+2; i++)
+    sum += (int)((s_cap.bg[j][i] >> (8*channel)) & 255);
+  return sum;
+}
+static int BatCourtMatch(void)
+{
+  if (s_cap.lit < 5 || s_bat.seven || s_bat.horizon < 60 || s_bat.horizon > 80) return 0;
+  int dark = BatPatch(181,37,2);
+  return dark > 0 && BatPatch(161,23,2) < 2*dark && BatPatch(224,21,2) < 2*dark &&
+         BatPatch(201,43,2) < 2*dark && BatPatch(214,42,2) > 2*dark &&
+         BatPatch(227,42,2) > 2*dark && BatPatch(33,20,2) > 2*dark &&
+         BatPatch(214,42,2)*3 > BatPatch(214,42,0)*4 && BatPatch(99,37,0) > 2*dark &&
+         BatPatch(68,42,0) > 2*BatPatch(181,37,0);
+}
+/* Four corner depths in camera space. The stage shader back-projects
+ * these screen coordinates onto the same rays as the original wall.
+ * Returns, lintels and beveled edges therefore meet at shared vertices
+ * while menus, fighters and targeting stay on their existing planes. */
+static void BatPanel(float l, float t, float r, float b, float tl, float tr,
+                     float bl, float br, float light)
+{
+  glUniform4f(BU(B_STAGE,"uA"),l,t,tl,tr);
+  glUniform4f(BU(B_STAGE,"uB"),r,b,bl,br);
+  glUniform3f(BU(B_STAGE,"uEdge"),0,(float)s_bat.horizon,light);
+  glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+}
+static void BatPier(float l, float t, float r, float b, float base, float rise, float light)
+{
+  const float f = base-rise, bevel = fminf(2,(r-l)*.20f);
+  BatPanel(l,t,l+bevel,b,base,f,base,f,1.23f);
+  BatPanel(l+bevel,t,r-bevel,b,f,f,f,f,light);
+  BatPanel(r-bevel,t,r,b,f,base,f,base,.66f);
+}
+static void BatCourt(void)
+{
+  if (!s_court || s_bat.seven || s_bat.horizon < 60 || s_bat.horizon > 80) return;
+  const uint8_t *keys = snesrecomp_sdl_get_keyboard_state();
+  if (keys && keys[SDL_SCANCODE_G] && SDL_GetKeyboardFocus()) return;
+  /* Keep even the closest post behind the furthest actor at row 84. */
+  const float wall = BatDepth((float)s_bat.horizon), room = wall-BatDepth(84)-3;
+  const float base = wall-1, depth = fminf(room*.70f,46);
+  const float lip = base-depth;
+  const int h = s_bat.horizon;
+  /* Left snow rail, stepped shop fronts, and their vertical timbers. */
+  BatPier(17,0,23,55,base,.70f*depth,1.10f);
+  BatPier(28,55,61,68,base,.51f*depth,.86f);
+  BatPanel(27,53,61,55,base,base,base-.51f*depth,base-.51f*depth,1.30f);
+  BatPier(81,0,97,51,base,.19f*depth,.89f);
+  BatPier(97,0,121,58,base,.47f*depth,1.10f);
+  BatPier(121,0,145,65,base,.84f*depth,1.07f);
+  /* Covered passage. Leave the snowy view through it at full distance. */
+  BatPier(145,0,208,h,base,depth,.90f);
+  BatPier(239,0,249,h,base,depth,1.15f);
+  BatPanel(208,0,239,27,lip,lip,lip,lip,1.05f);
+  BatPanel(208,27,239,30,lip,lip,base,base,.64f);
+  BatPanel(208,60,239,h,base,base,lip,lip,.80f);
+  /* Packing crates and the sill of the near shop project beyond the posts. */
+  BatPier(157,56,176,h,lip-1,.24f*depth,1.24f);
+  BatPanel(157,54,176,56,lip-1,lip-1,lip-1-.24f*depth,lip-1-.24f*depth,1.40f);
+  BatPier(122,54,143,65,base-.85f*depth,.12f*depth,1.16f);
+}
+#endif
 
 /* 0..1: how far a flash has whitened the figures themselves; their shadows go with them. */
 static float BatPale(void)
@@ -1091,6 +1184,9 @@ static int BattleScene(int dw, int dh, int w, int h)
   if (s_bat.horizon) {
     const float back = BAT_DIST - BatDepth((float)s_bat.horizon);
     BatWall(&vp, -900, 0, back, 900, 700, back, 0, s_bat.horizon);
+#ifdef _WIN32
+    BatCourt();
+#endif
     BatWall(&vp, -900, 0, back, 900, 0, 300, 1, s_bat.horizon);
   } else {
     const float back = BAT_DIST - wall;
