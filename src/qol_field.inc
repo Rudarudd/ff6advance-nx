@@ -372,6 +372,8 @@ typedef struct {
   int snow;
   uint32_t paving[32][16]; /* road, then snow from this map */
   int cols, rows;
+  int propsAt, stairsAt, cliffsAt, snowAt;
+  uint8_t anchors[N_ROW][N_COL]; /* sub-tile tests cannot be derived from the full tile key */
   uint32_t pattern[N_ROW][N_COL];
   char mark[N_ROW][N_COL];  /* diagnostic grid, published with the mesh */
   uint8_t deck[N_ROW][N_COL];
@@ -479,7 +481,7 @@ static void NShadow(Narshe *n, int a, int b, int z)
 }
 /* Cross gables have a north/south ridge. The end triangles sit in the
  * facade plane. Their two slopes share the ridge along its full length. */
-static void NGable(Narshe *n, int mid, int e, int half, int height, int depth, int flank)
+static void NGable(Narshe *n, int mid, int e, int half, int height, int depth, int flank, int right)
 {
   const int a = mid-half, b = mid+half, z = e+height, back = z-depth;
   const int peak = e-half;
@@ -490,7 +492,10 @@ static void NGable(Narshe *n, int mid, int e, int half, int height, int depth, i
     NFootprint(n,a-16,mid-8,e+7-depth,peak-depth-1,z,snow);
     NFootprint(n,mid-8,mid,peak-depth-1,peak-depth-1,z,snow);
   } else NBed(n,a,mid,e-depth-2,peak-depth-2,z);
-  NFootprint(n,mid,b,peak-depth-2,e-depth-2,z,snow);
+  if (right) {
+    NBed(n,mid,mid+8,peak-depth-1,peak-depth-1,z);
+    NBed(n,mid+8,b+16,peak-depth-1,e+7-depth,z);
+  } else NFootprint(n,mid,b,peak-depth-2,e-depth-2,z,snow);
   NShadow(n,a,b,z);
   NWalls(n,a,b,e,z,back);
   const RelV l = NF(a,e,z), r = NF(b,e,z), p = NF(mid,peak,z);
@@ -509,6 +514,15 @@ static void NGable(Narshe *n, int mid, int e, int half, int height, int depth, i
     NFace(n,148,farEdge,outer,lb,l);
     NFace(n,125,outer,l,NF(a,y,z),NF(a,y,z));
     NFace(n,82,farEdge,lb,NF(a,y-depth,back),NF(a,y-depth,back));
+    n->flanks++;
+  }
+  if (right) {
+    const int x = b+16, y = e+16;
+    NWalls(n,b,x,y,z,back);
+    const RelV outer = NF(x,y,z), farEdge = NF(x,y-depth,back);
+    NFace(n,108,rb,r,farEdge,outer);
+    NFace(n,125,r,outer,NF(b,y,z),NF(b,y,z));
+    NFace(n,82,rb,farEdge,NF(b,y-depth,back),NF(b,y-depth,back));
     n->flanks++;
   }
   n->gables++;
@@ -537,10 +551,12 @@ static void NWing(Narshe *n, int a, int b, int e, int span)
 }
 /* The roof at the cliff ends partway through its last tile. Match the
  * taper up to the rock instead of pulling an entire cliff tile forward. */
-static void NCliffEnd(Narshe *n, int x, int e)
+static void NCliffEnd(Narshe *n, int x, int e, int broad)
 {
   const int z = e+32, ridge = z-32+10;
-  const int span[] = {0,10,20,25}, width[] = {7,4,1,0};
+  const int narrowY[] = {0,10,20,25}, narrowX[] = {7,4,1,0};
+  const int broadY[] = {0,8,24,32}, broadX[] = {14,8,8,0};
+  const int *span = broad ? broadY : narrowY, *width = broad ? broadX : narrowX;
   for (int i = 0; i < 3; i++) {
     const int top = e-32+span[i], bottom = e-32+span[i+1];
     const int back = ridge + span[i]*22/32, front = ridge + span[i+1]*22/32;
@@ -587,6 +603,7 @@ static void NStack(Narshe *n, int mid, int e)
   }
   NFace(n,90, NP(a,z-top-2,z-3,a,top+2),NP(a,z-base,z-3,a,base),
         NP(b,z-top-2,z-3,b,top+2),NP(b,z-base,z-3,b,base));
+  n->anchors[e/8-4][mid/8-1] |= 4;
   n->stacks++;
 }
 /* Props use the same oblique texture coordinates as the buildings. Each
@@ -714,7 +731,10 @@ static void NStreet(Narshe *n, const RelIn *in, uint32_t tile[N_ROW][N_COL], int
     if (y+2 < h && (s[0] == 0xe9c356b8u || s[0] == 0xe2890ec8u || r[0] == 0x7a152e3fu ||
                     r[1] == 0x3e825f3bu || r[0] == 0xbb102952u) &&
         NPatternRect(in,a+2,b+4,6,4) == 0x7c64c61bu && NPatternRect(in,a+8,b+4,6,4) == 0x414faaecu &&
-        NPatternRect(in,a+2,b+8,6,8) == 0x860b5662u && NPatternRect(in,a+8,b+8,6,8) == 0xcfbc47feu) NBarrel(n,a,b);
+        NPatternRect(in,a+2,b+8,6,8) == 0x860b5662u && NPatternRect(in,a+8,b+8,6,8) == 0xcfbc47feu) {
+      n->anchors[y][x] |= 2;
+      NBarrel(n,a,b);
+    }
     if (r[0] == 0xe37832dfu && r[1] == 0x578a6a15u &&
         s[0] == 0xa500b2feu && s[1] == 0x693dd61au) NGrate(n,a,b);
     if (x+3 < w && y+4 < h && r[1] == 0x91a4ee55u && r[2] == 0x281ee798u &&
@@ -756,8 +776,16 @@ static void NSteps(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
         if (y+1 < h && bottom[y+1][x] > end) end = bottom[y+1][x];
         x++;
       }
-      if (x-left < 2 || (end == y+1 && (y == 0 ||
-          (!NStepTile(tile[y-1][left]) && !NStepTile(tile[y-1][x-1]))))) continue;
+      /* A boiler or a grate can hide part of a step. Accept a single
+       * remaining tile only under a full tread, and a staggered end
+       * pair only when it touches the corner of the same flight. */
+      const int above = y && (NStepTile(tile[y-1][left]) || NStepTile(tile[y-1][x-1]));
+      const int corner = y && x-left >= 2 &&
+        ((left >= 2 && NStepTile(tile[y-1][left-1]) && NStepTile(tile[y-1][left-2])) ||
+         (x+1 < w && NStepTile(tile[y-1][x]) && NStepTile(tile[y-1][x+1])));
+      if (x-left == 1 && !(above && ((left && NStepTile(tile[y-1][left-1])) ||
+                                     (x < w && NStepTile(tile[y-1][x]))))) continue;
+      if (end == y+1 && !above && !corner) continue;
       if (end-y > 8) end = y+8;
       for (int k = left; k < x; k++) bottom[y][k] = (int16_t)end;
     }
@@ -886,10 +914,15 @@ static void NCliffs(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
   }
   /* Adjacent level snow shares the cap's light. The original solver's
    * contact shade otherwise draws a dark rectangle at the shelf limit. */
-  for (int y = 0; y < h && n->count+1 < N_LIMIT; y++) for (int x = 0; x < w && n->count+1 < N_LIMIT; x++) {
-    if (rock[y+1][x+1] || n->mark[y][x] != 's' || n->deck[y][x]) continue;
-    const int a = x*8, b = y*8;
-    NFace(n,128,NF(a,b,b),NF(a,b+8,b+8),NF(a+8,b,b),NF(a+8,b+8,b+8));
+  n->snowAt = n->count;
+  /* One quad per run of coplanar snow. Test the actual emitted shelf,
+   * since an isolated cap can be discarded after the first pass. */
+  for (int y = 0; y < h && n->count+1 < N_LIMIT; y++) for (int x = 0; x < w && n->count+1 < N_LIMIT;) {
+    const int first = x;
+    while (x < w && !ht[2*y+1][2*x+1] && n->mark[y][x] == 's' && !n->deck[y][x]) x++;
+    if (first == x) { x++; continue; }
+    const int a = first*8, b = y*8;
+    NFace(n,128,NF(a,b,b),NF(a,b+8,b+8),NF(8*x,b,b),NF(8*x,b+8,b+8));
   }
   n->rocks = cells;
 }
@@ -901,6 +934,10 @@ static int NTip(const RelIn *in, int x, int y)
   return NPatternRect(in,8*x-4,8*y+3,4,5) == 0x222de000u &&
          NPatternRect(in,8*x,8*y+3,4,5) == 0x800f2526u;
 }
+static int NCross(uint32_t a, uint32_t b)
+{
+  return a == 0xa87ad2e4u && b == 0xf1329868u;
+}
 static int NRidge(const Narshe *n, int x, int y, int half)
 {
   const int peak = y-half;
@@ -911,11 +948,15 @@ static int NRidge(const Narshe *n, int x, int y, int half)
         (a == 0x2d3365c1u && b == 0x6d781c49u)) return (peak-j)*8;
     if (a != 0x08ad8b49u && a != 0x1d6a0fc2u && a != 0xcd0ab713u &&
         b != 0x2d218000u && b != 0x2cc128a1u && b != 0x81360d88u) {
+      /* A cap inset into a cross wing belongs to this ridge. A visible
+       * apex behind it takes precedence on a continuous slope. */
+      const int cap = NCross(a,b);
       /* A pipe or an intersecting roof can interrupt the spine. Only
        * bridge a short gap if a confirmed apex ends this same run. */
       if (half == 3 && span >= 16)
         for (int k = 1; k <= 3 && j >= k; k++)
           if (n->mark[j-k][x] == '?') return (peak-j+k)*8;
+      if (cap) return (peak-j)*8;
       break;
     }
     span += 8;
@@ -929,8 +970,105 @@ static void NMark(Narshe *n, int a, int b, int top, int end, char code)
       if (n->mark[y][x] != '?') n->mark[y][x] = code;
 }
 
-/* Match architectural motifs in the unoccluded map, never in a frame
- * containing party sprites, snow, dialogue or the animated smoke. */
+static int NStackBase(const uint32_t *a, const uint32_t *b)
+{
+  return a[0] == 0x4294a6d1u && a[1] == 0x8f9d58edu &&
+         b[0] == 0xa5b6b1e5u && b[1] == 0x3f907dadu;
+}
+static int NTrimColumn(uint32_t tile[N_ROW][N_COL], int x, int y, int w)
+{
+  const uint32_t *a = tile[y], *b = tile[y+1];
+  if (a[x] == 0x0e1f4ab1u && (b[x] == 0xdbe1c3bau || b[x] == 0x62f98832u)) return 1;
+  for (int k = x-1; k <= x; k++) if (k >= 0 && k+1 < w) {
+    if (NStackBase(a+k,b+k)) return 1;
+    if (NCross(a[k],a[k+1]) && b[k] == 0xcd0ab713u && b[k+1] == 0x81360d88u) return 1;
+  }
+  return 0;
+}
+/* Six-row pitches have a repeated inset interrupting the usual eave
+ * pair. Follow the unbroken back trim through gables and chimney bases.
+ * Build it once, before fitting the short wings along the same street. */
+static void NLongWings(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
+{
+  for (int y = 0; y+10 <= h; y++) for (int x = 0; x < w;) {
+    const int a = x;
+    while (x < w && NTrimColumn(tile,x,y,w)) x++;
+    if (a == x) { x++; continue; }
+    if (x-a < 6) continue;
+    int inset = 0;
+    for (int i = a; i+1 < x; i++)
+      if (tile[y+3][i] == 0x3f21bdfau && tile[y+3][i+1] == 0x93b7a947u &&
+          tile[y+4][i] == 0xc83528e7u && tile[y+4][i+1] == 0x40017448u &&
+          tile[y+5][i] == 0xa60b0a74u && tile[y+5][i+1] == 0xbff112f4u) inset++;
+    if (!inset) continue;
+    const int end = x < w && tile[y][x] == 0x1e4b26c4u && tile[y+5][x] == 0xa46c938eu ? x+1 : x;
+    NMark(n,a,end,y,y+6,'w');
+    NMark(n,a,end,y+6,y+10,'b');
+    NWing(n,a*8,end*8,(y+6)*8,48);
+    /* The stack follows the trim, not the low edge of this longer roof. */
+    for (int k = a; k+1 < x; k++)
+      if (NStackBase(tile[y]+k,tile[y+1]+k)) NStack(n,k*8+8,(y+4)*8);
+  }
+}
+/* A rear pitch meets a cross wing at its raised back edge. The inner
+ * ridge and the two eaves terminate against the same plane as the wing.
+ * Verify every center pair so a free-standing tip cannot grow a roof. */
+static void NRearSpans(Narshe *n, uint32_t tile[N_ROW][N_COL], int w, int h)
+{
+  for (int y = 3; y < h; y++) for (int x = 3; x+3 <= w; x++) {
+    if (tile[y-1][x-1] != 0xcd0ab713u || tile[y-1][x] != 0x81360d88u) continue;
+    int top = y-1;
+    while (top > 0 && y-top < 16 && tile[top-1][x-1] == 0xcd0ab713u &&
+           tile[top-1][x] == 0x81360d88u) top--;
+    const int apex = top && n->mark[top-1][x] == '?';
+    if (apex) top--;
+    const int shortEnd = apex && y-top == 3 && n->mark[y][x] == 'w' &&
+      tile[y][x-1] == 0x0e1f4ab1u && tile[y][x] == 0x0e1f4ab1u;
+    const int longEnd = !apex && y+4 <= h && y-top >= 6 && n->mark[y][x] == 'R' &&
+      NCross(tile[y][x-1],tile[y][x]) && tile[y][x-2] == 0x0e1f4ab1u &&
+      tile[y][x+1] == 0x0e1f4ab1u && n->mark[top][x] == '.';
+    if (!shortEnd && !longEnd) continue;
+    const int mid = x*8, b = top*8, e = y*8, z = e+32;
+    const int rise = shortEnd ? 16 : 24;
+    for (int side = -1; side <= 1; side += 2) {
+      const int edge = mid+side*24;
+      NBed(n,side<0?edge:mid,side<0?mid:edge,side<0?b+24:b,side<0?b:b+24,e);
+      NFace(n,side<0?148:108,NF(mid,b,b+32+rise),NF(mid,e,z+rise),
+            NF(edge,b+24,b+56),NF(edge,e,z));
+      if (longEnd) {
+        NFace(n,side<0?99:77,NF(edge,b+24,b+56),NF(edge,e,z),
+              NP(edge,0,b+56,edge-side*6,b+32),NP(edge,0,z,edge-side*6,e+8));
+        /* The cross strip narrows to a point at the front gable. */
+        const int l = side < 0 ? edge : mid, r = side < 0 ? mid : edge;
+        NBed(n,l,r,e,e,e+24);
+        const RelV end = NF(mid,e,z+rise);
+        NFace(n,140,NF(edge,e,z),NF(edge,e+24,e+64),end,end);
+        NMark(n,l/8,r/8,y,y+3,'w');
+      }
+    }
+    for (int i = 0; i < 3; i++) NMark(n,x-i-1,x+i+1,top+i,y,'r');
+    if (apex) { n->mark[top][x] = 'R'; n->gables++; }
+    if (longEnd) {
+      /* At the far end, a half-width pitch can emerge from behind
+       * another facade. Only the two exposed columns carry shingles. */
+      if (top >= 4 && tile[top-2][x-3] == 0x0e1f4ab1u && tile[top-2][x-2] == 0x0e1f4ab1u &&
+          tile[top-1][x-3] == 0xdbe1c3bau && tile[top-1][x-2] == 0x62f98832u &&
+          tile[top][x-3] == 0xdbe1c3bau && tile[top+1][x-2] == 0x08ad8b49u) {
+        NBed(n,mid-24,mid-8,b-16,b-16,b+16);
+        NRoof(n,mid-24,mid-8,b+16,b+48,32);
+        NMark(n,x-3,x-1,top-2,top+2,'w');
+        if (tile[top-4][x-2] == 0x2d3365c1u && tile[top-3][x-2] == 0x08ad8b49u) {
+          const RelV peak = NF(mid-8,b-32,b+24);
+          NFace(n,148,peak,NF(mid-8,b-16,b+32),NF(mid-24,b-16,b+16),NF(mid-24,b-16,b+16));
+          NMark(n,x-2,x-1,top-4,top-2,'r');
+        }
+      }
+      for (int i = 0; i < 3; i++) NMark(n,x-i-1,x+i+1,y+i,y+3,'r');
+      n->mark[y][x] = 'R';
+    }
+  }
+}
+
 static void BuildNarshe(Narshe *n, const RelIn *in)
 {
   uint32_t (*tile)[N_COL] = n->pattern;
@@ -944,6 +1082,7 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
       w < 8 || h < 12 || w > N_COL || h > N_ROW) return;
   n->cols = w; n->rows = h;
   memset(n->mark,'.',sizeof n->mark);
+  memset(n->anchors,0,sizeof n->anchors);
   memset(n->deck,0,sizeof n->deck);
   memset(peak,0,sizeof peak);
   memset(gate,0,sizeof gate);
@@ -954,7 +1093,10 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
     else if (NRock(t)) n->mark[y][x] = 'c';
     else if (NStepTile(t)) n->mark[y][x] = 't';
     else if (NPavement(t)) n->mark[y][x] = 'p';
-    if (x && NTip(in,x,y)) n->mark[y][x] = '?';
+    if (x && NTip(in,x,y)) {
+      n->anchors[y][x] |= 1;
+      n->mark[y][x] = '?';
+    }
   }
   /* The east building is on snow. Sample both materials before placing
    * any roofs. Each patch is a full 16-pixel repeat in world phase. */
@@ -986,6 +1128,7 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
     if (snow) n->snow = 1;
     else n->paved = 1;
   }
+  NLongWings(n,tile,w,h);
   /* Each key is a ridge or trim at a known offset from the eaves. */
   for (int y = 5; y+6 <= h; y++) for (int x = 2; x+2 <= w; x++) {
     const uint32_t *u = tile[y-2]+x, *v = tile[y-1]+x;
@@ -1016,17 +1159,27 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
       if (span > (y-half)*8) span = (y-half)*8;
       const int flank = half == 3 && x >= 5 &&
         tile[y+1][x-5] == 0x6fa36347u && tile[y+1][x-4] == 0x01a59d07u;
+      const int right = half == 3 && x+5 <= w &&
+        tile[y+1][x+4] == 0x1b1ed4a7u && tile[y+1][x+3] == 0xc151934fu;
       const int inn = half == 3 && y+8 <= h &&
         tile[y+4][x-3] == 0x5341e66fu && tile[y+4][x-2] == 0x40b41697u;
       const int height = inn ? 64 : gate[y][x] ? 48 : 40;
       const int top = y-half-span/8;
-      NMark(n,x-half-2*flank,x+half,y,y+height/8,'b');
+      NMark(n,x-half-2*flank,x+half+2*right,y,y+height/8,'b');
+      /* Continue the roof across both outer bays, even where its point
+       * meets another house. Keep the sloping silhouette in the report. */
+      for (int side = -1; side <= 1; side += 2) if (side < 0 ? flank : right) {
+        for (int k = 0; k < 2; k++) {
+          const int a = side < 0 ? x-half-1-k : x+half+k;
+          NMark(n,a,a+1,top+half+k,y+k+1,'r');
+        }
+      }
       for (int i = -half; i < half; i++) {
         const int rise = i < 0 ? -i-1 : i;
         NMark(n,x+i,x+i+1,top+rise,y,'r');
       }
       n->mark[top][x] = 'R';
-      NGable(n,x*8,y*8,half*8,height,span,flank);
+      NGable(n,x*8,y*8,half*8,height,span,flank,right);
       if (inn) NSign(n,x*8-24,y*8+32,y*8+height);
     }
     /* Merge continuous eaves into one wing, independent of tile seams. */
@@ -1040,7 +1193,7 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
       int bridge = 0;
       for (int k = begin-7; k <= begin-2; k++)
         if (k >= 0 && k+10 < w && gate[y][k] && gate[y][k+10]) bridge = 1;
-      if (bridge) continue;
+      if (bridge || n->mark[y-1][begin] == 'w') continue;
       if (begin >= 2 && tile[y-1][begin-2] == 0x0b61dc45u && tile[y-1][begin-1] == 0xd6ba034fu) begin -= 2;
       int span = 32;
       for (int k = begin; k < x; k++) {
@@ -1056,11 +1209,54 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
       NMark(n,begin,end,y,y+4,'b');
       NWing(n,begin*8,end*8,y*8,span);
       if (span == 32 && end < w && tile[y-4][end] == 0x03cc0a24u &&
-          tile[y-3][end] == 0xa23a5ebfu) NCliffEnd(n,end*8,y*8);
+          tile[y-3][end] == 0xa23a5ebfu) NCliffEnd(n,end*8,y*8,0);
+      if (span == 32 && end+1 < w && tile[y-4][end] == 0x0e1f4ab1u &&
+          tile[y-4][end+1] == 0x1e4b26c4u && tile[y-3][end] == 0x62f98832u &&
+          tile[y-2][end] == 0x62f98832u && tile[y-1][end-1] == 0x77309929u) {
+        NCliffEnd(n,end*8,y*8,1);
+        NMark(n,end,end+1,y-4,y,'w');
+      }
+      /* Fill the triangular valley between the trim and a neighboring
+       * gable. Continue the wing plane underneath the diagonal seam. */
+      if (span == 32 && end+3 < w && tile[y-4][end] == 0x0e1f4ab1u &&
+          tile[y-4][end+1] == 0x0e1f4ab1u && tile[y-3][end] == 0xdbe1c3bau &&
+          NCross(tile[y-4][end+2],tile[y-4][end+3])) {
+        const int u = end*8, v = (y-4)*8, ridge = v+42;
+        const RelV corner = NF(u+16,v,ridge);
+        NBed(n,u,u+16,v,v,v+16);
+        NFace(n,140,NF(u,v,ridge),NF(u,v+16,ridge+11),corner,corner);
+        NMark(n,end,end+1,y-4,y-3,'w');
+      }
+      if (span == 32 && begin+1 < w && tile[y-5][begin] == 0xdbe1c3bau &&
+          tile[y-5][begin+1] == 0x72ed4e87u && tile[y-4][begin] == 0xdbe1c3bau) {
+        const int a = begin*8, v = (y-4)*8;
+        NBed(n,a,a+16,v-8,v,v);
+        const RelV corner = NF(a+16,v,v+42);
+        NFace(n,134,NF(a,v-8,v+37),NF(a,v,v+42),corner,corner);
+        NMark(n,begin,begin+1,y-5,y-4,'w');
+      }
       for (int k = begin; k+1 < x; k++)
-        if (tile[y-4][k] == 0x4294a6d1u && tile[y-4][k+1] == 0x8f9d58edu &&
-            tile[y-3][k] == 0xa5b6b1e5u && tile[y-3][k+1] == 0x3f907dadu) NStack(n,k*8+8,y*8);
+        if (NStackBase(tile[y-4]+k,tile[y-3]+k)) NStack(n,k*8+8,y*8);
     }
+  }
+  NRearSpans(n,tile,w,h);
+  /* A cropped gable along the north boundary still has a complete
+   * fascia. Clip the slopes at row zero. Never sample the opposite rim. */
+  if (h >= 6) for (int x = 3; x+3 <= w; x++) {
+    if (tile[0][x-1] != 0x4b0c8702u || tile[0][x] != 0x21c262f2u ||
+        tile[1][x-2] != 0x01a59d07u || tile[1][x+1] != 0xc151934fu ||
+        tile[2][x-2] != 0xa811f72cu || tile[2][x] != 0xa811f72cu) continue;
+    const int mid=x*8, a=mid-24, b=mid+24;
+    NBed(n,a,b,0,0,48);
+    NWalls(n,a,b,16,48,32);
+    NFace(n,125,NF(a,16,48),NF(mid-8,0,48),NF(b,16,48),NF(mid+8,0,48));
+    for (int side = -1; side <= 1; side += 2) {
+      const int edge=mid+24*side;
+      const RelV front=NF(edge,16,48);
+      NFace(n,side<0?148:108,NF(edge,0,32),front,NF(mid+8*side,0,48),front);
+    }
+    NMark(n,x-3,x+3,0,2,'r');
+    NMark(n,x-3,x+3,2,6,'b');
   }
   /* Six-bay connector with a narrow fascia and a recessed opening.
    * Leave the original passage below the two courses of masonry open. */
@@ -1095,21 +1291,23 @@ static void BuildNarshe(Narshe *n, const RelIn *in)
         NFace(n,side<0?148:108,NF(mid,back,back+56),NF(mid,e,z+24),
               NF(edge,back+24,back+56),NF(edge,e,z));
       }
-      NMark(n,x-3,x+3,y+2,j+1,'r');
+      for (int k = 0; k < 3; k++) NMark(n,x-1-k,x+1+k,y+k,j+1,'r');
       n->mark[y][x] = 'R';
       n->gables++;
       break;
     }
   }
+  n->propsAt = n->count;
   NStreet(n,in,tile,w,h);
+  n->stairsAt = n->count;
   NSteps(n,tile,w,h);
+  n->cliffsAt = n->snowAt = n->count;
   NCliffs(n,tile,w,h);
   /* Fall back to the uninterrupted page instead of a partial solid. */
   if (n->count == N_LIMIT) n->count = 0;
 }
-/* An optional whole-map report. Only tile pattern IDs and annotation
- * codes leave the renderer. No ROM bytes, texture pixels or actor data. */
-static int NReport(FILE *out, const Narshe *n, int map)
+/* Optional map survey. No ROM bytes, texture pixels or actor data. */
+static int NReport(FILE *out, const Narshe *n, int map, int geometry)
 {
   if (!n->cols || !n->rows) return 0;
   fprintf(out,"{\"format\":\"narshe-1\",\"map\":%d,\"width\":%d,\"height\":%d,\n",map,n->cols,n->rows);
@@ -1124,7 +1322,31 @@ static int NReport(FILE *out, const Narshe *n, int map)
     for (int x = 0; x < n->cols; x++) fprintf(out,"%08x",(unsigned)n->pattern[y][x]);
     fprintf(out,"\"%s\n",y+1<n->rows ? "," : "");
   }
-  fputs("]}\n",out);
+  fputs("],\n\"anchors\":[",out);
+  int comma = 0;
+  for (int y = 0; y < n->rows; y++) for (int x = 0; x < n->cols; x++) {
+    if (!n->anchors[y][x]) continue;
+    fprintf(out,"%s[%d,%d,%d]",comma ? "," : "",x,y,(int)n->anchors[y][x]);
+    comma = 1;
+  }
+  fputs("]",out);
+  /* Optional survey of the actual mesh. Export only the surface category,
+   * light and four XYZ corners in eighth-pixels. Never emit UVs or colors. */
+  if (geometry && n->count) {
+    fputs(",\n\"mesh\":[",out);
+    for (int i = 0; i < n->count; i++) {
+      int kind = i < n->propsAt ? 0 : i < n->stairsAt ? 1 :
+                 i < n->cliffsAt ? 2 : i < n->snowAt ? 3 : 4;
+      const RelV *v = n->face[i];
+      if (v->id == 252 || v->id == 253) kind = 5;
+      fprintf(out,"%s[%d,%d",i ? ",\n" : "",kind,(int)v->light);
+      for (int k = 0; k < 4; k++)
+        fprintf(out,",%d,%d,%d",(int)v[k].p[0],(int)v[k].p[1],(int)v[k].p[2]);
+      fputc(']',out);
+    }
+    fputc(']',out);
+  }
+  fputs("}\n",out);
   return !ferror(out);
 }
 #endif
@@ -1439,7 +1661,8 @@ static void FieldReport(const uint8_t *keys)
   leaf = leaf ? leaf+1 : path;
   snprintf(leaf,64,"Narshe-Map-%03d.json",s_rel_map);
   FILE *out = fopen(path,"wb");
-  int ok = out && NReport(out,&s_town,s_rel_map);
+  const int geometry = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+  int ok = out && NReport(out,&s_town,s_rel_map,geometry);
   if (out && fclose(out)) ok = 0;
   fprintf(stderr,"[narshe] %s %s\n",ok ? "Wrote" : "Could not write",path);
 }
