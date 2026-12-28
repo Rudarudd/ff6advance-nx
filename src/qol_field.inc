@@ -37,10 +37,12 @@ static int s_fld_ready, s_fld_failed;
 #if defined(_WIN32)
 static int s_fld_bevel = 0;
 static const int s_fld_full_rows = 1;
+static const float s_fld_backing = .78f;
 static float s_fld_perspective = .30f;
 #else
 static int s_fld_bevel = 1;
 static const int s_fld_full_rows = 0;
+static const float s_fld_backing = .30f;
 static float s_fld_perspective = 1.0f;
 #endif
 enum { F_GROUND, F_BODY, F_PAGE };
@@ -461,6 +463,12 @@ static int FieldScroll(int a, int reg)                     /* the game's own num
 /* Before showing. */
 static int FieldReady(void)
 {
+#ifdef _WIN32
+  /* Windows already keeps all PPU rows. Hold End for a direct comparison
+   * with the source frame, without touching settings or restarting the map. */
+  const uint8_t *keys = snesrecomp_sdl_get_keyboard_state();
+  if (keys && keys[SDL_SCANCODE_END] && SDL_GetKeyboardFocus()) return 0;
+#endif
   if (!s_fl.tick || !s_fc.seen) return s_fl.valid && s_fl.tick - s_fl.last < 8;
   s_fl.last = s_fl.tick;
   s_fc.seen = 0;
@@ -499,6 +507,7 @@ static int FieldReady(void)
 static const char kPageV[] = GLSL(void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1., 0., 1.); });
 static const char kPageF[] = GLSL_FLD(
   layout(location = 0) out vec4 o; layout(location = 1) out vec4 u;
+  uniform float uBacking;
   uniform sampler2D uFull; uniform sampler2D uBg; uniform usampler2D uWord; uniform usampler2D uVram; uniform sampler2D uRgb;
   uniform sampler2D uDots; uniform sampler2D uRoom; uniform usampler2D uUnder;
   uniform ivec2 uOrg; uniform ivec2 uWin; uniform ivec2 uFar; uniform ivec4 uSize; uniform ivec4 uChars; uniform vec4 uGain; uniform vec3 uBack; uniform int uRedraw;
@@ -524,7 +533,7 @@ static const char kPageF[] = GLSL_FLD(
     bool stands = texelFetch(uDots, p, 0).r > 0.;
     vec3 c = top != 0 ? rgb(top) : uBack; vec3 g = c;
     if (stands) {
-      ivec2 at = ivec2(texelFetch(uUnder, p >> 4, 0).rg); g = c * .3;
+      ivec2 at = ivec2(texelFetch(uUnder, p >> 4, 0).rg); g = c * uBacking;
       if (at.x == 254) { if (low != 0) g = rgb(low); }
       else if (at.y != 255) { int o; int v = look((m & ~15) + (at - (p >> 4)) * 16 + (m & 15), o); if (v != 0) g = rgb(v); }
     }
@@ -791,6 +800,9 @@ static int FieldScene(int dw, int dh, int w, int h)
   glUniform4f(FU(F_PAGE, "uGain"), s_fl.gain[0], s_fl.gain[1], s_fl.gain[2], s_fl.conf);
   glUniform3f(FU(F_PAGE, "uBack"), (nothing & 255) / 255.0f, (nothing >> 8 & 255) / 255.0f, (nothing >> 16 & 255) / 255.0f);
   glUniform1i(FU(F_PAGE, "uRedraw"), s_fc.redraw);
+  /* Where the layers provide no floor, the fallback is shaded again by the
+   * ground pass. Avoid making this exposed strip almost black. */
+  glUniform1f(FU(F_PAGE, "uBacking"), s_fld_backing);
   glBindVertexArray(s_vao);
   glDrawArrays(GL_TRIANGLES, 0, 3);
 
